@@ -1,0 +1,115 @@
+@import "tailwindcss";
+
+@theme {
+  /* Arctic Blue & Coral Brand Identity */
+  --color-midnight-navy: #101c30;
+  --color-deep-ocean: #142943;
+  --color-atlantic-blue: #203b60;
+  --color-electric-blue: #3878f2;
+  --color-electric-blue-accessible: #2463dc;
+  --color-electric-blue-hover: #1e54bf;
+  --color-sunset-coral: #ff795c;
+  --color-coral-accessible: #c9462b;
+  --color-wicket-red: #d63b47;
+  --color-arctic-mist: #f0f4fa;
+  --color-snow-white: #ffffff;
+  --color-ice-blue: #dce8fc;
+  --color-primary-text: #142238;
+  --color-secondary-text: #52647d;
+  --color-muted-border: #dce4ef;
+
+  /* Typography (2 harmonious families) */
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-brand: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Manrope", ui-sans-serif, system-ui, sans-serif;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-midnight-navy);
+    color: var(--color-primary-text);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    min-height: 100svh;
+    overflow-x: hidden;
+    background-color: var(--color-arctic-mist);
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    letter-spacing: -0.025em;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-electric-blue);
+    outline-offset: 2px;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-brand {
+  font-family: var(--font-brand);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Broadcast scoreboard overlay — balanced so stadium artwork stays visible */
+.scoreboard-scrim {
+  background:
+    radial-gradient(80% 90% at 50% 0%, rgba(56, 120, 242, 0.2) 0%, rgba(20, 41, 67, 0.35) 55%, rgba(16, 28, 48, 0.72) 100%),
+    linear-gradient(90deg, rgba(16, 28, 48, 0.7) 0%, rgba(32, 59, 96, 0.38) 50%, rgba(16, 28, 48, 0.7) 100%);
+}
+
+/* Subtle vignette for split-panel authentication artwork */
+.auth-visual-scrim {
+  background:
+    linear-gradient(180deg, rgba(16, 28, 48, 0.78) 0%, rgba(20, 41, 67, 0.24) 44%, rgba(16, 28, 48, 0.88) 100%),
+    radial-gradient(70% 55% at 78% 24%, rgba(56, 120, 242, 0.22) 0%, transparent 65%);
+}
+
+/* Deep Ocean surface for Ask the Match */
+.deep-ocean-surface {
+  background:
+    radial-gradient(100% 80% at 100% 0%, rgba(56, 120, 242, 0.28) 0%, rgba(20, 41, 67, 0) 60%),
+    linear-gradient(155deg, #203b60 0%, #142943 58%, #101c30 100%);
+}
+
+.subtle-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.subtle-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.subtle-scroll::-webkit-scrollbar-thumb {
+  background: rgba(82, 100, 125, 0.3);
+  border-radius: 9999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

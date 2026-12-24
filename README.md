@@ -1,0 +1,144 @@
+# Krikbuzz Live
+
+> **Every ball. Every moment.** — A real-time, AI-ready cricket match centre built for India AI Open Round 2 (Full Stack Developer — Build track).
+
+## Current Milestone Status
+
+**Milestone 6 — Asynchronous Per-Ball AI Commentary, Grounded Cricket Q&A & Innings Summaries** (Complete — verified live against `gemini-3.5-flash-lite`)
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Monorepo foundation & JWT auth (M1) | Complete | MongoDB + Mongoose, bcrypt, Zod, RBAC middleware |
+| Arctic Blue & Coral visual identity (M1.2) | Complete | `Plus Jakarta Sans` + `Manrope`, responsive light/dark broadcast rhythm |
+| Pure cricket scoring engine (M2) | Complete | Deterministic, zero framework/DB/LLM dependencies |
+| Persistent `Match` & `Ball` models (M2) | Complete | Unique `{ matchId, seq }` index, monotonic `seq` across cycles |
+| Always-live `demo` simulator (M2) | Complete | Drift-compensated `setTimeout`, 2.5s default interval, MongoDB transactions |
+| Native `ws` WebSocket & ordered replay (M3) | Complete | `/ws?matchId=<id>&since=<seq>` attached to shared HTTP server, race-free replay |
+| Over predictions & live leaderboard (M4) | Complete | Unique compound index, race-free locking (incl. wides/no-balls), idempotent settlement |
+| Fan Chat, rate limiting & AI moderation (M5) | Complete | `POST/GET /api/matches/:id/chat`, 5 req/10s sliding window, live `gemini-3.5-flash-lite` |
+| Async batched AI commentary (M6) | Complete | Durable `Ball` queue (`batchSize=5`), strict `seq` validation, WS enrichment, factual fallback |
+| Grounded Ask the Match Q&A (M6) | Complete | Public `POST /api/matches/:id/ask`, consistent `asOfSeq` snapshot, evidence ID check, honest refusal |
+| Async AI innings summaries (M6) | Complete | Idempotent 3-highlight `InningsSummary` per `(matchId, cycleId, innings)` |
+
+## Technology Stack
+
+- **Frontend (`client/`):** React 19, Vite 6, Tailwind CSS v4, React Router v7, Motion, Lucide React, native browser `WebSocket`, Vitest + React Testing Library.
+- **Backend (`server/`):** Node.js (≥ 20), Express 4, native `ws` WebSocket server, MongoDB Atlas + Mongoose 8 (transactions), Zod, bcrypt, JWT Bearer (`HS256`), Helmet, CORS allowlist, `express-rate-limit`, Vitest + Supertest + `MongoMemoryReplSet`.
+
+## Local Setup
+
+```bash
+npm --prefix server install
+npm --prefix client install
+
+cp server/.env.example server/.env
+cp client/.env.example client/.env
+```
+
+### Key Environment Variables
+
+**`server/.env`**
+- `MONGODB_URI` — MongoDB Atlas replica-set URI (required for transactions)
+- `JWT_SECRET` — Random secret (≥ 32 characters)
+- `CORS_ORIGIN` — Exact frontend origin(s), e.g. `http://localhost:5173`
+- `SIMULATOR_ENABLED` — `true` (default outside tests) or `false`
+- `SIMULATOR_INTERVAL_MS` — Delivery cadence in ms (default `2500`, must stay `< 3000` for competition)
+- `WS_HEARTBEAT_INTERVAL_MS` — Ping/pong heartbeat interval in ms (default `25000`)
+- `WS_MAX_CONNECTIONS` — Concurrent WebSocket cap (default `500`)
+- `WS_MAX_BUFFERED_BYTES` — Per-client slow-consumer send buffer cap (default `524288`)
+- `WS_MAX_PENDING_BUFFER` — Per-client live event buffer cap during replay (default `500`)
+- `WS_REPLAY_BATCH_SIZE` — MongoDB ascending batch size during replay (default `200`)
+- `AI_PROVIDER` — `gemini` (default), `groq`, or `openrouter`
+- `AI_API_KEY` — Server-only LLM API key (NEVER expose via `VITE_`; required for live chat moderation)
+- `AI_MODEL` — Optional model override (default `gemini-3.5-flash-lite` for Gemini)
+- `AI_TIMEOUT_MS` — Bounded interactive LLM timeout in ms (default `8000` for chat moderation & Q&A)
+- `AI_MAX_CONCURRENCY` — Max parallel interactive LLM requests (default `10`; commentary pool capped at ≤ 2)
+- `AI_COMMENTARY_ENABLED` — `true` (default outside tests) or `false`
+- `AI_COMMENTARY_TIMEOUT_MS` — Dedicated commentary & innings-summary timeout in ms (default `20000`, reconciled with measured 16.4s 5-ball Gemini batches)
+- `AI_COMMENTARY_BATCH_SIZE` — Balls per Gemini batch (default `5`, range `1–20`)
+- `AI_COMMENTARY_MAX_WAIT_MS` — Max wait before flushing partial batch (default `12000`)
+- `AI_COMMENTARY_MAX_RPM` — Background commentary request budget per minute (default `12`)
+- `AI_COMMENTARY_MAX_RETRIES` — Max retry attempts per ball (default `3`)
+- `CHAT_RATE_LIMIT_MAX` — Max chat submission attempts per window (default `5`)
+- `CHAT_RATE_LIMIT_WINDOW_MS` — Sliding window duration in ms (default `10000`)
+
+**`client/.env`**
+- `VITE_API_BASE_URL` — Backend URL without trailing slash (default `http://localhost:5000`)
+- `VITE_WS_BASE_URL` — Native WebSocket base URL without trailing slash (default `ws://localhost:5000`; use `wss://` in production)
+
+## Development, Test, Lint, Build & Load-Test Commands
+
+```bash
+# Start BOTH backend API + native WebSocket server (with live simulator) + frontend together
+npm run dev
+
+# Or start individually
+npm --prefix server run dev       # API + WS + live demo simulator on :5000
+npm --prefix client run dev       # Frontend on :5173
+
+# Tests, Lint & Build
+npm test
+npm run lint
+npm run build
+
+# 50-client steady load test (62s) + concurrent reconnect storm (12 of 50 drop & replay)
+npm run test:load
+# Against a deployed WSS endpoint:
+# WS_LOAD_URL=wss://your-deploy.example.com/ws?matchId=demo npm run test:load
+```
+
+> **Local MongoDB vs. Atlas:** On a standalone local MongoDB instance (`NODE_ENV=development`), the simulator uses optimistic `lastSeq` updates with compensating rollback and logs a one-time notice. On **MongoDB Atlas** or a replica set (required in `production`), it automatically uses full multi-document ACID transactions (`session.withTransaction`).
+
+## Implemented API & WebSocket Contracts
+
+| Method & Path | Auth | Response |
+| --- | --- | --- |
+| `GET /api/health` | Public | `200 { "status": "ok" }` |
+| `POST /api/auth/signup` | Public | `201 { token, user }` (role strictly `"fan"`) |
+| `POST /api/auth/login` | Public | `200 { token, user }` |
+| `GET /api/auth/me` | Bearer JWT | `200 { user }` |
+| `GET /api/matches` | Public | `200 { matches: [demoSnapshot] }` |
+| `GET /api/matches/:id` | Public | `200 { match: snapshot }` |
+| `GET /api/matches/:id/balls?since=<seq>` | Public | `200 { balls: [...] }` (exact replay contract, ascending, no truncation; omitted `since` defaults to `0`) |
+| `GET /api/matches/:id/balls/recent?limit=30` | Public | `200 { balls: [...], latestSeq }` (bounded UI hydration, `limit` 1–100) |
+| `POST /api/matches/:id/simulate` | Admin Bearer | `201 { ball, match, transition }` (401 unauth, 403 fan) |
+| `POST /api/matches/:id/predictions` | Bearer JWT | `201 { prediction, window }` (`409` duplicate / locked / stale cycle) |
+| `GET /api/matches/:id/predictions/window` | Public | `200 { window }` (open/locked target over) |
+| `GET /api/matches/:id/predictions/me` | Bearer JWT | `200 { window, currentPrediction, lockedPrediction, stats, history }` |
+| `GET /api/matches/:id/leaderboard` | Public | `200 { matchId, scope, cycleId, totalParticipants, leaderboard }` (`?scope=all|cycle&limit=1..100`) |
+| `POST /api/matches/:id/chat` | Bearer JWT | `201 { message, moderation }` (`422` AI abuse block, `429` >5/10s + `Retry-After`, `503` fail-closed outage) |
+| `GET /api/matches/:id/chat` | Public | `200 { matchId, messages, hasOlder, hasNewer, oldestCursor, newestCursor }` (`?limit=1..100&before|after=<cursor>`) |
+| `POST /api/matches/:id/ask` | Public | `200 { answer, answerable, evidenceIds, snapshot }` (grounded Q&A, honest refusal, `503` on outage) |
+| `GET /api/matches/:id/innings-summaries` | Public | `200 { matchId, summaries }` (3-highlight AI summaries per completed innings) |
+| `GET /api/matches/:id/commentary/diagnostics` | Admin Bearer | `200 { totalEligibleBalls, aiCompletedBalls, pendingBalls, failedBalls, coveragePercent, ... }` |
+| `WS /ws?matchId=<id>&since=<seq>` | Public | Native `ws` stream emitting `{ type: "ball", seq, ... }` plus non-ball `replay_complete`, `prediction_window`, `prediction_settled`, `leaderboard`, `chat`, `commentary`, `innings_summary` |
+
+## Local 50-Client Load Test Results (Milestone 3)
+
+Measured locally against live MongoDB 8.2 (`SIMULATOR_INTERVAL_MS=2500`, `npm run test:load`):
+
+- **Steady 50-client test (62s):** 50/50 connected, 25 live balls (`seq 617→642`), 1,250/1,250 deliveries, **0 missing, 0 duplicates, 0 out-of-order**, latency **avg `106.34ms` / p50 `115ms` / p95 `154ms` / p99 `195ms` / max `196ms`** (`0` over 1000ms), simulator interval **avg `2508ms` (`2502–2515ms`)**.
+- **Concurrent reconnect storm (12 of 50 disconnected):** 12/12 reconnected, 60 total missed deliveries replayed (avg 5/client), **0 missing / 0 duplicates / 0 out-of-order** across both reconnected and uninterrupted clients.
+
+> Deployment load verification against MongoDB Atlas + HTTPS/WSS remains pending until cloud deployment credentials are configured.
+
+## Admin Provisioning
+
+```powershell
+$env:ADMIN_NAME="Krikbuzz Admin"
+$env:ADMIN_EMAIL="admin@example.com"
+$env:ADMIN_PASSWORD="ReplaceWithStrongUniquePassword!"
+npm --prefix server run admin:provision
+```
+
+## Storage & Operational Notes
+
+At a `2500ms` cadence, the simulator generates ~**34,560 deliveries/day** (~**1.38 million** over ~40 days through January 31, 2027). Do **not** configure a TTL index that drops deliveries required for replay. See `ARCHITECTURE.md` for measured document size estimates, index overhead, and Atlas tier guidance.
+
+## Known Limitations (Post-M6 Reliability Audit)
+
+- **Gemini free-tier burst quotas:** Verified live against `gemini-3.5-flash-lite` (no paid billing). Continuous 24/7 per-ball commentary at `2.5s` cadence generates `34,560 balls/day` (~`1.38M` over 40 days); even batched at `5` (`6,912 req/day`, `4.57M tok/day`), indefinite 24/7 free-tier sustainability is **not guaranteed** without checking the account's Google AI Studio quota dashboard (exact RPM/RPD/TPM caps are not returned by the `models` REST API).
+- **Measured commentary throughput (90s live run):** `24.0 balls/min` incoming vs `23.3 balls/min` AI-completed (`66/72` = `91.7%` coverage, `0` failed, `12` retried with `avgAttemptsPerBall: 1.14`, pending stayed bounded `5 → 6`). End-to-end ball-to-AI delay (including batch fill + retries): avg `12.3s`, p50 `9.5s`, p95 `26.5s`, max `70.5s`.
+- **LLM grounding validation boundary:** Ask the Match validates schema, exact cited `evidenceIds`, HTML safety, and deterministic numerical tokens (`hasUnsupportedNumericalClaim`). This catches obvious invented statistics (e.g., `"150 runs"` or `"148 km/h"`), but **does not mathematically guarantee zero subtle semantic hallucinations**.
+- **Database & scaling:** Production **MongoDB Atlas** replica-set & WSS load-test verification remain pending (local runs used standalone MongoDB 8.2 and `MongoMemoryReplSet` for transaction tests). The WebSocket hub, simulator, `withMatchLock`, `SlidingWindowChatLimiter`, and `CommentaryWorker` run in a single Node process (see `ARCHITECTURE.md` for horizontal scaling notes).
+- **Simplified cricket extras:** Wides and no-balls use the documented 1-run extra model without additional running.
