@@ -137,9 +137,16 @@ const matchSchema = new mongoose.Schema(
     // Pre-M6 historical balls below this seq are deliberately excluded, while
     // every eligible post-activation ball survives server restarts without abandonment.
     commentaryActivationSeq: { type: Number, default: null, min: 1 },
-    // Persisted provider rate-limit cooldown so restarts/sleep cycles honor
-    // long provider Retry-After windows (e.g., Gemini daily quota reset).
+    // Persisted Groq rate-limit cooldown + provider tag so restarts/sleep cycles
+    // honor Groq Retry-After windows without letting stale legacy-provider cooldowns block Groq.
     commentaryCooldownUntil: { type: Date, default: null },
+    commentaryCooldownProvider: { type: String, default: null },
+    // Persisted rolling 24h background commentary request counter so restarts
+    // cannot reset `AI_COMMENTARY_MAX_RPD` and exhaust interactive quota.
+    commentaryDailyUsage: {
+      windowStart: { type: Date, default: null },
+      count: { type: Number, default: 0, min: 0 },
+    },
 
     innings: { type: Number, enum: [1, 2], required: true },
     battingTeamId: { type: String, required: true },

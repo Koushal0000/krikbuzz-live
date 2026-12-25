@@ -22,7 +22,7 @@ const moderationDecisionSchema = z
   })
   .strict();
 
-const GEMINI_RESPONSE_SCHEMA = {
+const MODERATION_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   required: ['allowed', 'category', 'reason'],
   properties: {
@@ -74,7 +74,7 @@ export async function moderateChatMessage(text) {
   const { rawText, provider, model } = await generateStructuredJSON({
     systemPrompt: MODERATION_SYSTEM_PROMPT,
     userPrompt,
-    responseSchema: GEMINI_RESPONSE_SCHEMA,
+    responseSchema: MODERATION_RESPONSE_SCHEMA,
   });
   const latencyMs = Date.now() - start;
 

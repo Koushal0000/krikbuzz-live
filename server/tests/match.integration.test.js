@@ -29,6 +29,7 @@ beforeAll(async () => {
   process.env.BCRYPT_ROUNDS = '4';
   process.env.CORS_ORIGIN = 'http://localhost:5173';
   process.env.SIMULATOR_ENABLED = 'false';
+  process.env.AI_PROVIDER = 'groq';
   resetEnvCache();
 
   replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });

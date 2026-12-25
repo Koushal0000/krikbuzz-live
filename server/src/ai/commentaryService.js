@@ -7,11 +7,12 @@ import { Ball } from '../models/Ball.js';
 import { Match } from '../models/Match.js';
 import { matchEventBus } from '../services/matchEventBus.js';
 import {
-  clearProviderRateLimit,
+  clearRateLimit,
   generateStructuredJSON,
-  getActiveAIConfig,
-  getCommentaryYieldReason,
-  syncProviderRateLimitUntil,
+  getBackgroundQuotaSkipReason,
+  getQuotaSnapshot,
+  GROQ_PROVIDER,
+  syncRateLimitUntil,
 } from './aiProvider.js';
 
 const CLAIM_LEASE_MS = 60 * 1000;
@@ -71,7 +72,7 @@ const batchResponseSchema = z
   })
   .strict();
 
-const GEMINI_COMMENTARY_SCHEMA = {
+const COMMENTARY_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   required: ['commentaries'],
   properties: {
@@ -254,7 +255,7 @@ const MAX_PROVIDER_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
  * - Without a provider hint: caps at 5 minutes (`MAX_BACKOFF_MS`).
  * - With a provider-specified `retryAfterSeconds`: honors longer delays up to
  *   24 hours (`MAX_PROVIDER_RETRY_AFTER_MS`) so daily quota reset windows
- *   (e.g., Gemini `retryAfter=69148s`) are respected without wasted probes.
+ *   are respected without wasting interactive quota.
  */
 function getRetryDelayMs(attempts, retryAfterSeconds = null) {
   const safeAttempts = Math.max(0, Math.min(attempts, 6));
@@ -286,9 +287,13 @@ function getRateLimitCooldownMs(consecutiveRateLimits, retryAfterSeconds = null)
 
 /**
  * Durable, non-blocking asynchronous background worker that reads pending
- * `Ball` records from MongoDB, enriches them in configurable batches via Gemini,
+ * `Ball` records from MongoDB, enriches them in quota-aware batches via Groq,
  * persists valid AI commentary without altering scoring facts, and broadcasts
  * `{ type: "commentary", matchId, seq, commentary, commentarySource: "ai" }`.
+ *
+ * Strictly yields whenever interactive chat/Q&A is active, cooling down, or
+ * live Groq quota headers reach the reserved interactive headroom. Unenriched
+ * deliveries remain honestly labeled as factual fallback commentary.
  *
  * Strictly decoupled from `simulateOneDelivery()`, `withMatchLock()`, and ball replay.
  */
@@ -298,6 +303,7 @@ export class CommentaryWorker {
     batchSize = null,
     maxWaitMs = null,
     maxRpm = null,
+    maxRpd = null,
     maxRetries = null,
     timeoutMs = null,
     workerConcurrency = 1,
@@ -309,6 +315,7 @@ export class CommentaryWorker {
     this.batchSize = batchSize ?? env.AI_COMMENTARY_BATCH_SIZE;
     this.maxWaitMs = maxWaitMs ?? env.AI_COMMENTARY_MAX_WAIT_MS;
     this.maxRpm = maxRpm ?? env.AI_COMMENTARY_MAX_RPM;
+    this.maxRpd = maxRpd ?? env.AI_COMMENTARY_MAX_RPD;
     this.maxRetries = maxRetries ?? env.AI_COMMENTARY_MAX_RETRIES;
     this.timeoutMs = timeoutMs ?? env.AI_COMMENTARY_TIMEOUT_MS;
     this.workerConcurrency = Math.max(1, Math.min(2, workerConcurrency));
@@ -321,6 +328,8 @@ export class CommentaryWorker {
     this.cooldownUntil = 0;
     this.consecutiveRateLimits = 0;
     this.requestTimestamps = [];
+    this.dailyWindowStartMs = 0;
+    this.dailyRequestCount = 0;
 
     // Observable runtime telemetry
     this.metrics = {
@@ -338,21 +347,69 @@ export class CommentaryWorker {
   }
 
   /**
-   * Restores any persisted provider rate-limit cooldown from `Match` so restarts
-   * or sleep cycles do not waste quota probing an exhausted provider.
+   * Restores persisted Groq cooldown and rolling 24h background usage counter
+   * from `Match` so restarts/sleep cycles never reset `AI_COMMENTARY_MAX_RPD`.
+   * Stale cooldowns from removed legacy providers (e.g., Gemini) are ignored and cleared.
    */
   async hydrateCooldownFromMatch() {
     const doc = await Match.findOne({ matchId: this.matchId })
-      .select('commentaryCooldownUntil')
+      .select('commentaryCooldownUntil commentaryCooldownProvider commentaryDailyUsage')
       .lean();
+
+    const nowMs = Date.now();
     if (doc?.commentaryCooldownUntil) {
       const ts = new Date(doc.commentaryCooldownUntil).getTime();
-      if (Number.isFinite(ts) && ts > Date.now()) {
+      if (doc.commentaryCooldownProvider === GROQ_PROVIDER && Number.isFinite(ts) && ts > nowMs) {
         this.cooldownUntil = Math.max(this.cooldownUntil, ts);
-        syncProviderRateLimitUntil(getActiveAIConfig('commentary').provider, ts);
+        syncRateLimitUntil(ts);
+      } else {
+        // Clear expired cooldown or stale legacy-provider cooldown (e.g. old Gemini 429)
+        await Match.updateOne(
+          { matchId: this.matchId },
+          { $set: { commentaryCooldownUntil: null, commentaryCooldownProvider: null } }
+        ).catch(() => {});
       }
     }
-    return this.cooldownUntil > Date.now() ? new Date(this.cooldownUntil).toISOString() : null;
+
+    const usage = doc?.commentaryDailyUsage;
+    if (usage?.windowStart && Number.isFinite(usage.count)) {
+      const startMs = new Date(usage.windowStart).getTime();
+      if (Number.isFinite(startMs) && nowMs - startMs < 24 * 60 * 60 * 1000) {
+        this.dailyWindowStartMs = startMs;
+        this.dailyRequestCount = usage.count;
+      } else {
+        this.dailyWindowStartMs = 0;
+        this.dailyRequestCount = 0;
+      }
+    }
+
+    return this.cooldownUntil > nowMs ? new Date(this.cooldownUntil).toISOString() : null;
+  }
+
+  _getActiveDailyCount(nowMs) {
+    if (!this.dailyWindowStartMs || nowMs - this.dailyWindowStartMs >= 24 * 60 * 60 * 1000) {
+      return 0;
+    }
+    return this.dailyRequestCount;
+  }
+
+  async _recordDailyRequest(nowMs) {
+    const dayMs = 24 * 60 * 60 * 1000;
+    if (!this.dailyWindowStartMs || nowMs - this.dailyWindowStartMs >= dayMs) {
+      this.dailyWindowStartMs = nowMs;
+      this.dailyRequestCount = 1;
+      await Match.updateOne(
+        { matchId: this.matchId },
+        { $set: { commentaryDailyUsage: { windowStart: new Date(nowMs), count: 1 } } }
+      ).catch(() => {});
+      return;
+    }
+
+    this.dailyRequestCount += 1;
+    await Match.updateOne(
+      { matchId: this.matchId },
+      { $inc: { 'commentaryDailyUsage.count': 1 } }
+    ).catch(() => {});
   }
 
   start() {
@@ -381,17 +438,14 @@ export class CommentaryWorker {
   }
 
   _hasBudget(now) {
-    if (now < this.cooldownUntil) return false;
-    if (getCommentaryYieldReason(now) !== null) return false;
-    const cutoff = now - 60000;
-    this.requestTimestamps = this.requestTimestamps.filter((ts) => ts > cutoff);
-    return this.requestTimestamps.length < this.maxRpm;
+    return this._getSkipReason(now) === null;
   }
 
   _getSkipReason(now) {
     if (now < this.cooldownUntil) return 'budget_or_cooldown';
-    const yieldReason = getCommentaryYieldReason(now);
-    if (yieldReason) return yieldReason;
+    const quotaReason = getBackgroundQuotaSkipReason(now);
+    if (quotaReason) return quotaReason;
+    if (this._getActiveDailyCount(now) >= this.maxRpd) return 'daily_budget_exhausted';
     const cutoff = now - 60000;
     this.requestTimestamps = this.requestTimestamps.filter((ts) => ts > cutoff);
     if (this.requestTimestamps.length >= this.maxRpm) return 'budget_or_cooldown';
@@ -401,8 +455,8 @@ export class CommentaryWorker {
   async _tick() {
     if (!this.running) return;
 
-    // Launch up to `workerConcurrency` overlapping batches so slow 16s Gemini calls
-    // do not fall behind the 2.5s ball cadence (2 * 5 / 16s ~= 37 balls/min > 24 balls/min).
+    // Sequential quota-aware pacing (default concurrency=1) so background
+    // enrichment stays strictly inside reserved budget.
     while (
       this.running &&
       this.activeBatches.size < this.workerConcurrency &&
@@ -531,6 +585,7 @@ export class CommentaryWorker {
 
     const facts = claimed.map(toCompactBallFact);
     this.requestTimestamps.push(nowMs);
+    await this._recordDailyRequest(nowMs);
     this.metrics.providerRequests += 1;
     this.metrics.lastRunAt = now.toISOString();
 
@@ -541,9 +596,9 @@ export class CommentaryWorker {
         channel: 'commentary',
         systemPrompt: COMMENTARY_SYSTEM_PROMPT,
         userPrompt: JSON.stringify(facts),
-        responseSchema: GEMINI_COMMENTARY_SCHEMA,
+        responseSchema: COMMENTARY_RESPONSE_SCHEMA,
         temperature: 0.2,
-        maxOutputTokens: Math.min(2048, facts.length * 80 + 100),
+        maxOutputTokens: Math.min(2048, facts.length * 100 + 250),
         timeoutMs: this.timeoutMs,
       });
     } catch (err) {
@@ -561,10 +616,15 @@ export class CommentaryWorker {
         );
         const untilMs = Math.max(this.cooldownUntil, Date.now() + rateLimitWaitMs);
         this.cooldownUntil = untilMs;
-        // Persist cooldown on Match so Render restarts/sleep cycles honor the full window
+        // Persist Groq cooldown + provider tag so Render restarts honor the full window
         await Match.updateOne(
           { matchId: this.matchId },
-          { $set: { commentaryCooldownUntil: new Date(untilMs) } }
+          {
+            $set: {
+              commentaryCooldownUntil: new Date(untilMs),
+              commentaryCooldownProvider: GROQ_PROVIDER,
+            },
+          }
         ).catch(() => {});
       }
 
@@ -613,10 +673,10 @@ export class CommentaryWorker {
 
     if (this.consecutiveRateLimits > 0 || this.cooldownUntil > 0) {
       this.cooldownUntil = 0;
-      clearProviderRateLimit(getActiveAIConfig('commentary').provider);
+      clearRateLimit();
       await Match.updateOne(
         { matchId: this.matchId },
-        { $set: { commentaryCooldownUntil: null } }
+        { $set: { commentaryCooldownUntil: null, commentaryCooldownProvider: null } }
       ).catch(() => {});
     }
     this.consecutiveRateLimits = 0;
@@ -751,6 +811,16 @@ export class CommentaryWorker {
       batchSize: this.batchSize,
       maxWaitMs: this.maxWaitMs,
       maxRpm: this.maxRpm,
+      maxRpd: this.maxRpd,
+      dailyRequestsUsed: this._getActiveDailyCount(Date.now()),
+      dailyWindowResetAt:
+        this.dailyWindowStartMs && this._getActiveDailyCount(Date.now()) > 0
+          ? new Date(this.dailyWindowStartMs + 24 * 60 * 60 * 1000).toISOString()
+          : null,
+      interactiveReserveRpd: getEnv().AI_INTERACTIVE_RESERVE_RPD,
+      interactiveReserveTpm: getEnv().AI_INTERACTIVE_RESERVE_TPM,
+      quotaSnapshot: getQuotaSnapshot(),
+      cooldownUntil: this.cooldownUntil > Date.now() ? new Date(this.cooldownUntil).toISOString() : null,
       totalEligibleBalls: total,
       aiCompletedBalls: completed,
       pendingBalls: pending,

@@ -74,8 +74,8 @@ beforeAll(async () => {
   process.env.JWT_SECRET = 'test-jwt-secret-milestone-5-at-least-32-chars!!';
   process.env.CORS_ORIGIN = 'http://localhost:5173';
   process.env.SIMULATOR_ENABLED = 'false';
-  process.env.AI_PROVIDER = 'gemini';
-  process.env.AI_MODEL = 'gemini-2.5-flash-lite';
+  process.env.AI_PROVIDER = 'groq';
+  process.env.AI_MODEL = 'openai/gpt-oss-20b';
   process.env.CHAT_RATE_LIMIT_MAX = '5';
   process.env.CHAT_RATE_LIMIT_WINDOW_MS = '10000';
   resetEnvCache();

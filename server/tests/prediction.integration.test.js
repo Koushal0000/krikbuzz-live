@@ -71,6 +71,7 @@ beforeAll(async () => {
   process.env.JWT_SECRET = 'test-jwt-secret-milestone-4-at-least-32-chars!!';
   process.env.CORS_ORIGIN = 'http://localhost:5173';
   process.env.SIMULATOR_ENABLED = 'false';
+  process.env.AI_PROVIDER = 'groq';
   resetEnvCache();
   resetTransactionSupportCache();
 

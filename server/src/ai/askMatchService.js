@@ -14,7 +14,7 @@ const askResponseSchema = z
   })
   .strict();
 
-const GEMINI_ASK_SCHEMA = {
+const ASK_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   required: ['answerable', 'answer', 'evidenceIds'],
   properties: {
@@ -91,7 +91,7 @@ export async function askMatchQuestion({ matchId, question }) {
     channel: 'interactive',
     systemPrompt: ASK_SYSTEM_PROMPT,
     userPrompt,
-    responseSchema: GEMINI_ASK_SCHEMA,
+    responseSchema: ASK_RESPONSE_SCHEMA,
     temperature: 0,
     maxOutputTokens: 280,
   });

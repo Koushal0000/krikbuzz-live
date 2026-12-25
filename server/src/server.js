@@ -81,15 +81,14 @@ async function startServer() {
   });
   console.log('[ws] Native WebSocket server attached at /ws.');
 
-  const interactiveAI = getActiveAIConfig('interactive');
-  const commentaryAI = getActiveAIConfig('commentary');
+  const aiConfig = getActiveAIConfig();
   console.log(
-    `[ai] interactive=${interactiveAI.provider}/${interactiveAI.model} (key=${interactiveAI.apiKey ? 'set' : 'missing'}) commentary=${commentaryAI.provider}/${commentaryAI.model} (key=${commentaryAI.apiKey ? 'set' : 'missing'})`
+    `[ai] soleProvider=${aiConfig.provider}/${aiConfig.model} (key=${aiConfig.apiKey ? 'set' : 'missing'}) interactiveReserveRpd=${aiConfig.interactiveReserveRpd} interactiveReserveTpm=${aiConfig.interactiveReserveTpm}`
   );
 
   let commentaryWorker = null;
   let unsubscribeInningsSummary = null;
-  if (env.commentaryEnabled && commentaryAI.apiKey) {
+  if (env.commentaryEnabled && aiConfig.apiKey) {
     // Persisted one-time activation boundary: excludes pre-M6 backlog while
     // NEVER abandoning eligible post-activation balls across restarts.
     const activationSeq = await ensureCommentaryActivationSeq(DEMO_MATCH_ID);
@@ -98,6 +97,7 @@ async function startServer() {
       batchSize: env.AI_COMMENTARY_BATCH_SIZE,
       maxWaitMs: env.AI_COMMENTARY_MAX_WAIT_MS,
       maxRpm: env.AI_COMMENTARY_MAX_RPM,
+      maxRpd: env.AI_COMMENTARY_MAX_RPD,
       maxRetries: env.AI_COMMENTARY_MAX_RETRIES,
       timeoutMs: env.AI_COMMENTARY_TIMEOUT_MS,
       workerConcurrency: env.AI_COMMENTARY_CONCURRENCY,
@@ -107,7 +107,7 @@ async function startServer() {
     registerCommentaryWorker(commentaryWorker);
     commentaryWorker.start();
     console.log(
-      `[commentary] Async worker started (provider=${commentaryAI.provider}/${commentaryAI.model}, batchSize=${env.AI_COMMENTARY_BATCH_SIZE}, timeoutMs=${env.AI_COMMENTARY_TIMEOUT_MS}, concurrency=${env.AI_COMMENTARY_CONCURRENCY}, maxWaitMs=${env.AI_COMMENTARY_MAX_WAIT_MS}, maxRpm=${env.AI_COMMENTARY_MAX_RPM}, activationSeq=${activationSeq}${hydratedCooldown ? `, cooldownUntil=${hydratedCooldown}` : ''}).`
+      `[commentary] Quota-aware worker started (provider=${aiConfig.provider}/${aiConfig.model}, batchSize=${env.AI_COMMENTARY_BATCH_SIZE}, timeoutMs=${env.AI_COMMENTARY_TIMEOUT_MS}, concurrency=${env.AI_COMMENTARY_CONCURRENCY}, maxWaitMs=${env.AI_COMMENTARY_MAX_WAIT_MS}, maxRpm=${env.AI_COMMENTARY_MAX_RPM}, maxRpd=${env.AI_COMMENTARY_MAX_RPD}, activationSeq=${activationSeq}${hydratedCooldown ? `, cooldownUntil=${hydratedCooldown}` : ''}).`
     );
 
     // Async post-commit 3-highlight innings summary (never blocks ball pipeline)

@@ -6,10 +6,14 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import {
   generateStructuredJSON,
   getActiveAIConfig,
+  getBackgroundQuotaSkipReason,
   getCommentaryYieldReason,
+  getQuotaSnapshot,
+  parseDurationSeconds,
   resetAIPriorityStateForTests,
   resetAIProviderOverride,
   setAIProviderOverride,
+  setQuotaSnapshotForTests,
   toStandardJsonSchema,
 } from '../src/ai/aiProvider.js';
 import {
@@ -96,14 +100,11 @@ beforeAll(async () => {
   process.env.JWT_SECRET = 'test-jwt-secret-milestone-6-at-least-32-chars!!';
   process.env.CORS_ORIGIN = 'http://localhost:5173';
   process.env.SIMULATOR_ENABLED = 'false';
-  process.env.AI_PROVIDER = 'gemini';
-  process.env.AI_MODEL = 'gemini-3.5-flash-lite';
-  delete process.env.AI_INTERACTIVE_PROVIDER;
-  delete process.env.AI_INTERACTIVE_API_KEY;
-  delete process.env.AI_INTERACTIVE_MODEL;
-  delete process.env.AI_COMMENTARY_PROVIDER;
-  delete process.env.AI_COMMENTARY_API_KEY;
-  delete process.env.AI_COMMENTARY_MODEL;
+  process.env.AI_PROVIDER = 'groq';
+  process.env.AI_MODEL = 'openai/gpt-oss-20b';
+  process.env.AI_INTERACTIVE_RESERVE_RPD = '70';
+  process.env.AI_INTERACTIVE_RESERVE_TPM = '2500';
+  process.env.AI_COMMENTARY_MAX_RPD = '20';
   resetEnvCache();
   resetTransactionSupportCache();
 
@@ -411,7 +412,7 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
     await expect(
       generateStructuredJSON({ channel: 'interactive', systemPrompt: 's', userPrompt: 'u', retryDelaysMs: [] })
     ).rejects.toMatchObject({ statusCode: 503, code: 'AI_RATE_LIMITED' });
-    expect(getCommentaryYieldReason()).toBe('shared_rate_limit_cooldown');
+    expect(getCommentaryYieldReason()).toBe('rate_limit_cooldown');
 
     // Once priority state clears, durable pending ball recovers cleanly
     resetAIPriorityStateForTests();
@@ -424,10 +425,10 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
     expect(ball.commentaryStatus).toBe('completed');
   });
 
-  it('logs sanitized upstream Gemini error metadata without leaking API keys and differentiates 429 vs 5xx errors', async () => {
+  it('logs sanitized upstream Groq error metadata without leaking API keys and differentiates 429 vs 5xx errors', async () => {
     resetAIProviderOverride();
     const prevKey = process.env.AI_API_KEY;
-    const fakeKey = 'AQ.TestSecretKeyValue123456789';
+    const fakeKey = 'gsk_TestSecretKeyValue123456789';
     process.env.AI_API_KEY = fakeKey;
     resetEnvCache();
 
@@ -436,13 +437,23 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
       new Response(
         JSON.stringify({
           error: {
-            code: 429,
-            status: 'RESOURCE_EXHAUSTED',
+            code: 'rate_limit_exceeded',
+            type: 'tokens',
             message: `Quota exceeded for key ${fakeKey}`,
-            details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '12s' }],
           },
         }),
-        { status: 429, headers: { 'Content-Type': 'application/json' } }
+        {
+          status: 429,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-ratelimit-limit-requests': '100',
+            'x-ratelimit-remaining-requests': '12',
+            'x-ratelimit-reset-requests': '14m24s',
+            'x-ratelimit-limit-tokens': '8000',
+            'x-ratelimit-remaining-tokens': '900',
+            'x-ratelimit-reset-tokens': '2.01s',
+          },
+        }
       )
     );
 
@@ -458,15 +469,20 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
         statusCode: 503,
         code: 'AI_RATE_LIMITED',
         providerStatus: 429,
-        retryAfterSeconds: 12,
+        retryAfterSeconds: 864,
         message: 'AI service is momentarily busy. Please try again in a few seconds.',
       });
 
+      const snap = getQuotaSnapshot();
+      expect(snap.limitRequests).toBe(100);
+      expect(snap.remainingRequests).toBe(12);
+      expect(snap.remainingTokens).toBe(900);
+
       expect(warnSpy).toHaveBeenCalledTimes(1);
       const logged = warnSpy.mock.calls[0].join(' ');
+      expect(logged).toContain('provider=groq');
       expect(logged).toContain('httpStatus=429');
-      expect(logged).toContain('status=RESOURCE_EXHAUSTED');
-      expect(logged).toContain('retryAfter=12s');
+      expect(logged).toContain('retryAfter=864s');
       expect(logged).not.toContain(fakeKey);
       expect(logged).toContain('[REDACTED]');
     } finally {
@@ -551,37 +567,22 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
     expect(ball2.commentaryStatus).toBe('permanently_failed');
   });
 
-  it('routes interactive to Groq and commentary to Gemini with strict schema, reasoning_effort, per-provider isolation, and persisted 69148s cooldown', async () => {
-    const savedEnv = {
-      AI_PROVIDER: process.env.AI_PROVIDER,
-      AI_MODEL: process.env.AI_MODEL,
-      AI_API_KEY: process.env.AI_API_KEY,
-      AI_INTERACTIVE_PROVIDER: process.env.AI_INTERACTIVE_PROVIDER,
-      AI_INTERACTIVE_MODEL: process.env.AI_INTERACTIVE_MODEL,
-      AI_INTERACTIVE_API_KEY: process.env.AI_INTERACTIVE_API_KEY,
-    };
-
-    const fakeGeminiKey = 'AQ.FakeGeminiSecretKey123456';
+  it('uses Groq as sole provider with strict schema, reasoning_effort, interactive quota reservation, daily cap, and persisted cooldown across commentary and innings summaries', async () => {
+    const savedKey = process.env.AI_API_KEY;
     const fakeGroqKey = 'gsk_FakeGroqSecretKey123456789';
-    process.env.AI_PROVIDER = 'gemini';
-    process.env.AI_MODEL = 'gemini-3.5-flash-lite';
-    process.env.AI_API_KEY = fakeGeminiKey;
-    process.env.AI_INTERACTIVE_PROVIDER = 'groq';
-    process.env.AI_INTERACTIVE_MODEL = 'openai/gpt-oss-20b';
-    delete process.env.AI_INTERACTIVE_API_KEY;
+    process.env.AI_API_KEY = fakeGroqKey;
     resetEnvCache();
 
     try {
-      // Never leak Gemini key into Groq when Groq key is omitted
-      const noGroqKey = getActiveAIConfig('interactive');
-      expect(noGroqKey.provider).toBe('groq');
-      expect(noGroqKey.model).toBe('openai/gpt-oss-20b');
-      expect(noGroqKey.apiKey).toBe('');
+      const cfg = getActiveAIConfig();
+      expect(cfg.provider).toBe('groq');
+      expect(cfg.model).toBe('openai/gpt-oss-20b');
+      expect(cfg.interactiveReserveRpd).toBe(70);
+      expect(cfg.interactiveReserveTpm).toBe(2500);
 
-      const commCfg = getActiveAIConfig('commentary');
-      expect(commCfg.provider).toBe('gemini');
-      expect(commCfg.model).toBe('gemini-3.5-flash-lite');
-      expect(commCfg.apiKey).toBe(fakeGeminiKey);
+      expect(parseDurationSeconds('14m24s')).toBe(864);
+      expect(parseDurationSeconds('2.01s')).toBeCloseTo(2.01, 2);
+      expect(parseDurationSeconds('1h2m3s')).toBe(3723);
 
       // Standard JSON Schema conversion for Groq strict mode
       const converted = toStandardJsonSchema({
@@ -602,11 +603,8 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
         },
       });
 
-      // With Groq key set, verify Groq payload shape (`json_schema`, `reasoning_effort`, `max_completion_tokens`)
-      process.env.AI_INTERACTIVE_API_KEY = fakeGroqKey;
-      resetEnvCache();
+      // Verify exact Groq HTTP payload shape (`json_schema`, `reasoning_effort`, `max_completion_tokens`)
       resetAIProviderOverride();
-
       const captured = [];
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (url, init) => {
         captured.push({ url, body: JSON.parse(init.body) });
@@ -615,7 +613,18 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
             choices: [{ message: { content: JSON.stringify({ allowed: true, category: 'safe', reason: 'Clean cheer' }) } }],
             usage: { prompt_tokens: 80, completion_tokens: 40 },
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              'x-ratelimit-limit-requests': '100',
+              'x-ratelimit-remaining-requests': '95',
+              'x-ratelimit-reset-requests': '10m',
+              'x-ratelimit-limit-tokens': '8000',
+              'x-ratelimit-remaining-tokens': '7500',
+              'x-ratelimit-reset-tokens': '2s',
+            },
+          }
         );
       });
 
@@ -645,33 +654,102 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
       expect(captured[0].body.response_format.json_schema.strict).toBe(true);
       expect(captured[0].body.response_format.json_schema.schema.additionalProperties).toBe(false);
 
-      // Quiet window on Groq does NOT block Gemini commentary
-      expect(getCommentaryYieldReason(Date.now(), 'gemini')).toBeNull();
+      // Reserve RPD guard: remainingRequests <= 70 blocks BOTH commentary AND innings summaries
+      resetAIPriorityStateForTests();
+      setQuotaSnapshotForTests({
+        limitRequests: 100,
+        remainingRequests: 65,
+        resetRequestsAtMs: Date.now() + 600000,
+        limitTokens: 8000,
+        remainingTokens: 7500,
+        resetTokensAtMs: Date.now() + 2000,
+      });
+      expect(getBackgroundQuotaSkipReason(Date.now())).toBe('interactive_quota_reserved');
 
-      // Gemini 69148s (19.2h) cooldown is honored in full and persisted across restarts
       await simulateOneDelivery({ matchId: 'demo', forcedOutcome: buildOutcome('single') });
+      const workerReserved = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRpd: 20 });
+      const reservedRes = await workerReserved.processOneBatch({ forceFlush: true });
+      expect(reservedRes.skippedReason).toBe('interactive_quota_reserved');
+      expect((await Ball.findOne({ matchId: 'demo', seq: 1 }).lean()).commentaryStatus).toBe('pending');
+
+      const summaryReserved = await generateInningsSummary({
+        matchId: 'demo',
+        cycleId: 'demo-c1',
+        innings: 1,
+        summaryData: { innings: 1, teamId: 'mum', totalRuns: 100, wickets: 5, legalBalls: 120, extras: { total: 4 }, battingStats: [], bowlingStats: [], overHistory: [] },
+      });
+      expect(summaryReserved.skippedReason).toBe('interactive_quota_reserved');
+
+      // Reserve TPM guard: remainingTokens <= 2500 also blocks background commentary
+      setQuotaSnapshotForTests({
+        limitRequests: 100,
+        remainingRequests: 95,
+        resetRequestsAtMs: Date.now() + 600000,
+        limitTokens: 8000,
+        remainingTokens: 2000,
+        resetTokensAtMs: Date.now() + 2000,
+      });
+      expect(getBackgroundQuotaSkipReason(Date.now())).toBe('interactive_token_reserved');
+
+      // Local rolling daily cap (`maxRpd`) persists across restarts even without headers
+      resetAIPriorityStateForTests();
+      const workerCapped = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRpd: 1 });
+      setAIProviderOverride(async () => ({ commentaries: [{ seq: 1, commentary: 'Single taken cleanly.' }] }));
+      expect((await workerCapped.processOneBatch({ forceFlush: true })).processed).toBe(1);
+      await simulateOneDelivery({ matchId: 'demo', forcedOutcome: buildOutcome('dot') });
+      expect((await workerCapped.processOneBatch({ forceFlush: true })).skippedReason).toBe('daily_budget_exhausted');
+
+      // Simulated server restart: new worker hydrates persisted daily cap and stays capped
+      const workerRestarted = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRpd: 1 });
+      await workerRestarted.hydrateCooldownFromMatch();
+      expect((await workerRestarted.processOneBatch({ forceFlush: true })).skippedReason).toBe('daily_budget_exhausted');
+
+      // Stale legacy Gemini cooldown MUST be ignored and cleared without blocking Groq
+      resetAIPriorityStateForTests();
+      await Match.updateOne(
+        { matchId: 'demo' },
+        {
+          $set: {
+            commentaryCooldownUntil: new Date(Date.now() + 69148 * 1000),
+            commentaryCooldownProvider: 'gemini',
+            commentaryDailyUsage: { windowStart: null, count: 0 },
+          },
+        }
+      );
+      const workerAfterLegacy = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRpd: 20 });
+      expect(await workerAfterLegacy.hydrateCooldownFromMatch()).toBeNull();
+      const clearedDoc = await Match.findOne({ matchId: 'demo' }).select('commentaryCooldownUntil commentaryCooldownProvider').lean();
+      expect(clearedDoc.commentaryCooldownUntil).toBeNull();
+      expect(clearedDoc.commentaryCooldownProvider).toBeNull();
+
+      // Historical Gemini-attributed commentary remains untouched (genuine attribution preserved)
+      await Ball.updateOne(
+        { matchId: 'demo', seq: 1 },
+        { $set: { commentaryProvider: 'gemini', commentaryModel: 'gemini-3.5-flash-lite' } }
+      );
+      const histBall = await Ball.findOne({ matchId: 'demo', seq: 1 }).lean();
+      expect(histBall.commentaryProvider).toBe('gemini');
+      expect(histBall.commentaryModel).toBe('gemini-3.5-flash-lite');
+
+      // Long Groq provider cooldown (69148s = 19.2h) is honored in full & persisted with provider='groq'
+      resetAIPriorityStateForTests();
       setAIProviderOverride(async () => {
         const err = new AppError('Busy', 503, 'AI_RATE_LIMITED');
         err.providerStatus = 429;
         err.retryAfterSeconds = 69148;
         throw err;
       });
-      const worker1 = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRetries: 2 });
+      const worker1 = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRpd: 20, maxRetries: 2 });
       const r1 = await worker1.processOneBatch({ forceFlush: true });
       expect(r1.retryAfterMs).toBe(69148 * 1000);
 
       const persistedMatch = await Match.findOne({ matchId: 'demo' }).select('commentaryCooldownUntil').lean();
-      expect(persistedMatch.commentaryCooldownUntil).toBeTruthy();
       expect(new Date(persistedMatch.commentaryCooldownUntil).getTime() - Date.now()).toBeGreaterThan(69000 * 1000);
 
-      // Restarted worker hydrates the persisted cooldown and skips probing Gemini
-      const worker2 = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRetries: 2 });
-      const hydrated = await worker2.hydrateCooldownFromMatch();
-      expect(hydrated).toBeTruthy();
-      const skipped = await worker2.processOneBatch({ forceFlush: true });
-      expect(skipped.skippedReason).toBe('budget_or_cooldown');
+      const worker2 = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRpd: 20, maxRetries: 2 });
+      expect(await worker2.hydrateCooldownFromMatch()).toBeTruthy();
+      expect((await worker2.processOneBatch({ forceFlush: true })).skippedReason).toBe('budget_or_cooldown');
 
-      // Innings summaries MUST also respect Gemini's persisted cooldown (0 provider calls)
       let summaryCalls = 0;
       setAIProviderOverride(async () => {
         summaryCalls += 1;
@@ -681,25 +759,13 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
         matchId: 'demo',
         cycleId: 'demo-c1',
         innings: 1,
-        summaryData: {
-          innings: 1,
-          teamId: 'mum',
-          totalRuns: 100,
-          wickets: 5,
-          legalBalls: 120,
-          extras: { total: 4 },
-          battingStats: [],
-          bowlingStats: [],
-          overHistory: [],
-        },
+        summaryData: { innings: 1, teamId: 'mum', totalRuns: 100, wickets: 5, legalBalls: 120, extras: { total: 4 }, battingStats: [], bowlingStats: [], overHistory: [] },
       });
       expect(skippedSummary.skippedReason).toBe('provider_cooldown');
       expect(summaryCalls).toBe(0);
     } finally {
-      for (const [k, v] of Object.entries(savedEnv)) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
+      if (savedKey === undefined) delete process.env.AI_API_KEY;
+      else process.env.AI_API_KEY = savedKey;
       resetEnvCache();
       resetAIProviderOverride();
     }

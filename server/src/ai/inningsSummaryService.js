@@ -6,11 +6,11 @@ import { InningsSummary } from '../models/InningsSummary.js';
 import { Match } from '../models/Match.js';
 import { matchEventBus } from '../services/matchEventBus.js';
 import {
-  clearProviderRateLimit,
+  clearRateLimit,
   generateStructuredJSON,
-  getActiveAIConfig,
-  isProviderCoolingDown,
-  syncProviderRateLimitUntil,
+  getBackgroundQuotaSkipReason,
+  GROQ_PROVIDER,
+  syncRateLimitUntil,
 } from './aiProvider.js';
 
 const summarySchema = z
@@ -19,7 +19,7 @@ const summarySchema = z
   })
   .strict();
 
-const GEMINI_SUMMARY_SCHEMA = {
+const SUMMARY_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   required: ['highlights'],
   properties: {
@@ -50,9 +50,13 @@ export async function generateInningsSummary({
     return { summary: existing, created: false };
   }
 
-  const commentaryProvider = getActiveAIConfig('commentary').provider;
-  if (isProviderCoolingDown(commentaryProvider)) {
-    return { summary: null, created: false, skippedReason: 'provider_cooldown' };
+  const quotaSkip = getBackgroundQuotaSkipReason(Date.now(), { skipQuietWindow: true });
+  if (quotaSkip) {
+    return {
+      summary: null,
+      created: false,
+      skippedReason: quotaSkip === 'rate_limit_cooldown' ? 'provider_cooldown' : quotaSkip,
+    };
   }
 
   let matchDoc = null;
@@ -63,13 +67,26 @@ export async function generateInningsSummary({
       source = matchDoc.firstInningsSummary;
     }
   } else {
-    matchDoc = await Match.findOne({ matchId }).select('commentaryCooldownUntil').lean();
+    matchDoc = await Match.findOne({ matchId })
+      .select('commentaryCooldownUntil commentaryCooldownProvider')
+      .lean();
   }
   if (matchDoc?.commentaryCooldownUntil) {
     const cooldownMs = new Date(matchDoc.commentaryCooldownUntil).getTime();
-    if (Number.isFinite(cooldownMs) && cooldownMs > Date.now()) {
-      syncProviderRateLimitUntil(commentaryProvider, cooldownMs);
+    if (
+      matchDoc.commentaryCooldownProvider === GROQ_PROVIDER &&
+      Number.isFinite(cooldownMs) &&
+      cooldownMs > Date.now()
+    ) {
+      syncRateLimitUntil(cooldownMs);
       return { summary: null, created: false, skippedReason: 'provider_cooldown' };
+    }
+    if (matchDoc.commentaryCooldownProvider !== GROQ_PROVIDER) {
+      // Stale legacy-provider cooldown (e.g. old Gemini 429) must not block Groq
+      await Match.updateOne(
+        { matchId },
+        { $set: { commentaryCooldownUntil: null, commentaryCooldownProvider: null } }
+      ).catch(() => {});
     }
   }
   if (!source) {
@@ -101,7 +118,7 @@ export async function generateInningsSummary({
       channel: 'commentary',
       systemPrompt: SUMMARY_SYSTEM_PROMPT,
       userPrompt: JSON.stringify(facts),
-      responseSchema: GEMINI_SUMMARY_SCHEMA,
+      responseSchema: SUMMARY_RESPONSE_SCHEMA,
       temperature: 0.2,
       maxOutputTokens: 260,
       timeoutMs: getEnv().AI_COMMENTARY_TIMEOUT_MS,
@@ -113,17 +130,22 @@ export async function generateInningsSummary({
           ? Math.min(24 * 60 * 60 * 1000, Math.round(err.retryAfterSeconds * 1000))
           : 60 * 1000;
       const untilMs = Date.now() + waitMs;
-      syncProviderRateLimitUntil(commentaryProvider, untilMs);
+      syncRateLimitUntil(untilMs);
       await Match.updateOne(
         { matchId },
-        { $set: { commentaryCooldownUntil: new Date(untilMs) } }
+        {
+          $set: {
+            commentaryCooldownUntil: new Date(untilMs),
+            commentaryCooldownProvider: GROQ_PROVIDER,
+          },
+        }
       ).catch(() => {});
       return { summary: null, created: false, skippedReason: 'provider_cooldown', errorCode: 'AI_RATE_LIMITED' };
     }
     throw err;
   }
 
-  clearProviderRateLimit(commentaryProvider);
+  clearRateLimit();
 
   const cleaned = String(result.rawText || '')
     .trim()

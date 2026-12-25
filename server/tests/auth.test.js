@@ -25,6 +25,7 @@ beforeAll(async () => {
   process.env.JWT_AUDIENCE = TEST_AUDIENCE;
   process.env.BCRYPT_ROUNDS = '4';
   process.env.CORS_ORIGIN = 'http://localhost:5173';
+  process.env.AI_PROVIDER = 'groq';
   resetEnvCache();
 
   mongoServer = await MongoMemoryServer.create();

@@ -57,11 +57,15 @@ cp client/.env.example client/.env
 - `AI_COMMENTARY_TIMEOUT_MS` — Dedicated commentary & innings-summary timeout in ms (default `20000`, reconciled with measured 16.4s 5-ball Gemini batches)
 - `AI_COMMENTARY_BATCH_SIZE` — Balls per Gemini batch (default `5`, range `1–20`)
 - `AI_COMMENTARY_MAX_WAIT_MS` — Max wait before flushing partial batch (default `12000`)
-- `AI_COMMENTARY_MAX_RPM` — Background commentary request budget per minute (default `12`)
+- `AI_PROVIDER` / `AI_API_KEY` / `AI_MODEL` — Sole AI provider: **Groq** (`groq` / `openai/gpt-oss-20b`; server-only, Gemini removed)
+- `AI_INTERACTIVE_RESERVE_RPD` — Minimum Groq requests/day kept strictly reserved for chat moderation & Ask the Match (default `70`)
+- `AI_INTERACTIVE_RESERVE_TPM` — Minimum Groq tokens/minute kept strictly reserved for interactive requests (default `2500`)
+- `AI_COMMENTARY_BATCH_SIZE` — Balls per background commentary batch (default `10`)
+- `AI_COMMENTARY_MAX_WAIT_MS` — Max wait to fill a batch before flushing (default `25000`)
+- `AI_COMMENTARY_MAX_RPM` — Background commentary request budget per minute (default `2`)
+- `AI_COMMENTARY_MAX_RPD` — Rolling 24h background commentary cap (default `20`, leaving `≥ 80/100` RPD for interactive features)
 - `AI_COMMENTARY_MAX_RETRIES` — Max retry attempts per ball for non-429 errors (default `3`; HTTP `429` stays `retryable_failed`)
 - `AI_COMMENTARY_CONCURRENCY` — Concurrent background commentary batches (`1` or `2`, default `1`)
-- `AI_INTERACTIVE_PROVIDER` / `AI_INTERACTIVE_API_KEY` / `AI_INTERACTIVE_MODEL` — Optional override for interactive chat moderation & Ask the Match (production: `groq` / `openai/gpt-oss-20b`; never falls back to `AI_API_KEY` when provider differs)
-- `AI_COMMENTARY_PROVIDER` / `AI_COMMENTARY_API_KEY` / `AI_COMMENTARY_MODEL` — Optional override for background commentary & innings summaries (production: `gemini` / `gemini-3.5-flash-lite`)
 - `CHAT_RATE_LIMIT_MAX` — Max chat submission attempts per window (default `5`)
 - `CHAT_RATE_LIMIT_WINDOW_MS` — Sliding window duration in ms (default `10000`)
 
@@ -153,10 +157,11 @@ At a `2500ms` cadence, the simulator generates ~**34,560 deliveries/day** (~**1.
 - **Atlas M0 Free (`512 MB`) logical quota constraint:** Atlas M0 enforces its `512 MB` limit on **uncompressed logical BSON (`dataSize`) + indexes (`indexSize`)**, *not* compressed physical disk. At measured `1,115 B/ball` + `~65–87 B/ball` indexes (`3.60 MB / 512 MB` used at `2,699` balls):
   - **24/7 continuous simulation (`34,560 balls/day`):** burns `~38.9–39.6 MB/day` → **`~1,442–1,468 MB` over 37 days** (exhausts `512 MB` in **~13 days / ~Jan 7, 2027**). **Continuous 24/7 sustainability through Jan 31, 2027 is NOT guaranteed on Atlas M0.**
   - **Actual observed duty cycle (`~3,668 balls/day` incl. idle sleep):** burns `~4.2 MB/day` → **`~162 MB` over 37 days** (fits inside `512 MB` only when Render sleeps off-peak).
-- **Dual-provider AI architecture & free-tier quota reality:**
-  - **Interactive channel (`chat` moderation & `Ask the Match`):** Routed to **Groq `openai/gpt-oss-20b`** (`strict: true` JSON Schema, `reasoning_effort: 'low'`, `max_completion_tokens >= 768`; retired `llama-3.1-8b-instant` is no longer available on the account). Verified live: **`100` RPD rolling (`resetRequests: 14m24s`), `8,000` TPM (`resetTokens: 2.01s`)**, **`6/6` moderation (`442–635 ms`)**, **`3/3` grounded Q&A (`413–430 ms`)**. Feasible for evaluation, demos, and normal interactive fan traffic, **not** high-volume bursts.
-  - **Background channel (per-ball commentary & innings summaries):** Retained on **Gemini `gemini-3.5-flash-lite`** (`workerConcurrency: 1`, no paid billing). Production Render logs confirmed Gemini free-tier daily quota exhaustion (`HTTP 429 RESOURCE_EXHAUSTED`, `retryAfter=69148s` ≈ `19.2 h`). Both `CommentaryWorker` **and** `generateInningsSummary()` honor the full provider cooldown (up to `24 h`), persisted in `Match.commentaryCooldownUntil` across restarts/sleep cycles. `429` responses remain `retryable_failed` (never `permanently_failed`).
-  - **Per-provider isolation:** Cooldowns and quiet windows are scoped per provider so a Gemini daily exhaustion never blocks Groq chat/Q&A, and Groq calls never pause Gemini. Failures still fail closed cleanly with HTTP `503`.
+- **Sole Groq AI provider & honest free-tier quota limitations:**
+  - **Gemini removed entirely.** All AI features (chat moderation, Ask the Match, batched commentary, and innings summaries) run through **Groq `openai/gpt-oss-20b`** (`strict: true` JSON Schema, `reasoning_effort: 'low'`, `max_completion_tokens >= 768`; retired `llama-3.1-8b-instant` is not available).
+  - **Measured Groq account quotas:** **`100` RPD** (rolling `resetRequests: 14m24s`), **`8,000` TPM** (`resetTokens: 2.01s`). Verified live: **`6/6` moderation (`442–635 ms`)**, **`3/3` grounded Q&A (`413–430 ms`)**.
+  - **Strict interactive quota reservation:** Live `x-ratelimit-*` headers are tracked on every Groq response. Background commentary and innings summaries yield whenever interactive calls are active, during the `4 s` quiet window, on persisted `Match.commentaryCooldownUntil`, whenever `remainingRequests <= 70` (`AI_INTERACTIVE_RESERVE_RPD`) or `remainingTokens <= 2500` (`AI_INTERACTIVE_RESERVE_TPM`), or after `20` background requests/day (`AI_COMMENTARY_MAX_RPD`).
+  - **Honest per-ball AI limitation:** Continuous 24/7 simulation produces **`34,560 balls/day`**. Even batched at `10` balls/request, covering every ball requires **`3,456` RPD** (`34.6×` over Groq's `100` RPD free tier). Groq free tier supports interactive chat/Q&A plus up to **`200` AI-enriched balls/day** (`20` batches × `10`) — **not** every ball 24/7. Remaining balls stay durably queued and are honestly labeled `FACTUAL` in the UI. Failures fail closed cleanly with HTTP `503`.
 - **LLM grounding validation boundary:** Ask the Match validates schema, exact cited `evidenceIds`, HTML safety, and deterministic numerical tokens (`hasUnsupportedNumericalClaim`), catching obvious invented stats without mathematically guaranteeing zero subtle hallucinations.
 - **Single-process scaling & cricket simplification:** WebSocket hub, simulator, `withMatchLock`, `SlidingWindowChatLimiter`, and `CommentaryWorker` run in one Node process (see `ARCHITECTURE.md` for Redis scaling notes). Wides and no-balls use the documented 1-run extra model without additional running.
 - **Known test timing note:** Under heavy parallel CPU contention (`npm test` + concurrent lint), `server/tests/chat.integration.test.js` line 323 (`expect(ballDurationMs).toBeLessThan(250)`) once measured `253 ms` (3 ms jitter). The strict `< 250 ms` assertion is intentionally preserved; rerun standalone if triggered.

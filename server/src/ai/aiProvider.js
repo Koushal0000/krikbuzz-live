@@ -2,38 +2,29 @@ import { getEnv } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 
 /**
- * Reusable server-only AI provider abstraction.
+ * Sole Groq AI provider abstraction for Krikbuzz Live (`openai/gpt-oss-20b` default).
  *
- * Designed to serve:
- *   - Milestone 5: Chat moderation (structured JSON output)
- *   - Milestone 6: Ball commentary, grounded cricket Q&A, innings summaries
+ * Serves:
+ *   - Interactive (highest priority): Chat moderation & Ask the Match Q&A
+ *   - Background (quota-reserved): Batched ball commentary & innings summaries
  *
  * Never exposes API keys in logs, URLs, or frontend responses.
- * Uses native Node `fetch` + `AbortController` timeout + bounded concurrency.
+ * Uses native Node `fetch`, strict JSON Schema structured outputs, live
+ * `x-ratelimit-*` header tracking, and hard interactive quota reservation.
  */
 
-const DEFAULT_MODELS = Object.freeze({
-  gemini: 'gemini-3.5-flash-lite',
-  groq: 'openai/gpt-oss-20b',
-  openrouter: 'google/gemini-2.5-flash-lite',
-});
+export const GROQ_PROVIDER = 'groq';
+export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-20b';
+const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
 let testProviderOverride = null;
 
-// Separate concurrency pools so background commentary NEVER starves
-// interactive chat moderation or user-initiated Ask the Match Q&A.
+// Separate concurrency pools so background commentary NEVER blocks interactive calls.
 const pools = {
   interactive: { active: 0, queue: [] },
   commentary: { active: 0, queue: [] },
 };
 
-// Per-provider priority & quota protection state.
-// - When both channels share the same provider (e.g. both Gemini), background
-//   commentary yields whenever interactive traffic is active, inside a short
-//   quiet window afterward, or after HTTP 429.
-// - When channels use distinct providers (e.g. Groq interactive + Gemini
-//   commentary), a Gemini daily quota cooldown (e.g. 69148s) NEVER blocks Groq,
-//   and Groq interactive calls NEVER pause Gemini.
 const INTERACTIVE_QUIET_WINDOW_MS = 4000;
 const INTERACTIVE_RETRY_DELAYS_MS = Object.freeze([450, 1000]);
 const MAX_INTERACTIVE_RETRY_AFTER_SECONDS = 2;
@@ -43,25 +34,85 @@ const SHARED_RATE_LIMIT_DEFAULT_COOLDOWN_MS = 15000;
 const SHARED_RATE_LIMIT_MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const REASONING_MIN_COMPLETION_TOKENS = 768;
 
-const providerStates = new Map();
+let activeInteractiveCount = 0;
+let lastInteractiveFinishedAt = 0;
+let rateLimitUntil = 0;
 
-function getProviderState(provider) {
-  const key = String(provider || 'gemini');
-  let st = providerStates.get(key);
-  if (!st) {
-    st = { activeInteractiveCount: 0, lastInteractiveFinishedAt: 0, rateLimitUntil: 0 };
-    providerStates.set(key, st);
-  }
-  return st;
-}
+// Live Groq rate-limit header snapshot captured from every API response
+let quotaSnapshot = null;
 
-function resetPriorityState() {
-  providerStates.clear();
+function resetRuntimeState() {
+  activeInteractiveCount = 0;
+  lastInteractiveFinishedAt = 0;
+  rateLimitUntil = 0;
+  quotaSnapshot = null;
 }
 
 /**
- * Converts our Gemini-style uppercase response schema (`OBJECT`/`STRING`/etc.)
- * into standard strict JSON Schema accepted by Groq/OpenAI-compatible APIs.
+ * Parses Go-style duration strings used by Groq rate-limit headers
+ * (e.g. "14m24s", "2.01s", "1h5m10s", "250ms") into seconds.
+ */
+export function parseDurationSeconds(value) {
+  if (value === null || value === undefined) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  const plain = Number(raw);
+  if (Number.isFinite(plain) && plain > 0) return plain;
+
+  const regex = /(\d+(?:\.\d+)?)(h|ms|m|s)/gi;
+  let total = 0;
+  let matched = false;
+  let m;
+  while ((m = regex.exec(raw)) !== null) {
+    matched = true;
+    const n = Number(m[1]);
+    const unit = m[2].toLowerCase();
+    if (unit === 'h') total += n * 3600;
+    else if (unit === 'm') total += n * 60;
+    else if (unit === 's') total += n;
+    else if (unit === 'ms') total += n / 1000;
+  }
+  return matched && total > 0 ? total : null;
+}
+
+function captureQuotaHeaders(headers, now = Date.now()) {
+  if (!headers?.get) return;
+  const limitReq = Number(headers.get('x-ratelimit-limit-requests'));
+  const remReq = Number(headers.get('x-ratelimit-remaining-requests'));
+  const resetReqSec = parseDurationSeconds(headers.get('x-ratelimit-reset-requests'));
+  const limitTok = Number(headers.get('x-ratelimit-limit-tokens'));
+  const remTok = Number(headers.get('x-ratelimit-remaining-tokens'));
+  const resetTokSec = parseDurationSeconds(headers.get('x-ratelimit-reset-tokens'));
+
+  if (!Number.isFinite(remReq) && !Number.isFinite(remTok)) return;
+
+  quotaSnapshot = {
+    limitRequests: Number.isFinite(limitReq) ? limitReq : null,
+    remainingRequests: Number.isFinite(remReq) ? remReq : null,
+    resetRequestsAtMs: resetReqSec ? now + Math.round(resetReqSec * 1000) : null,
+    limitTokens: Number.isFinite(limitTok) ? limitTok : null,
+    remainingTokens: Number.isFinite(remTok) ? remTok : null,
+    resetTokensAtMs: resetTokSec ? now + Math.round(resetTokSec * 1000) : null,
+    updatedAt: new Date(now).toISOString(),
+  };
+}
+
+export function getQuotaSnapshot(now = Date.now()) {
+  if (!quotaSnapshot) return null;
+  const reqResetElapsed =
+    quotaSnapshot.resetRequestsAtMs !== null && now >= quotaSnapshot.resetRequestsAtMs;
+  const tokResetElapsed =
+    quotaSnapshot.resetTokensAtMs !== null && now >= quotaSnapshot.resetTokensAtMs;
+  return {
+    ...quotaSnapshot,
+    requestsWindowReset: reqResetElapsed,
+    tokensWindowReset: tokResetElapsed,
+  };
+}
+
+/**
+ * Converts our uppercase schema descriptor (`OBJECT`/`STRING`/etc.)
+ * into standard strict JSON Schema accepted by Groq `response_format: json_schema`.
  */
 export function toStandardJsonSchema(schema) {
   if (!schema || typeof schema !== 'object') return null;
@@ -88,44 +139,67 @@ export function toStandardJsonSchema(schema) {
 }
 
 /**
- * Returns the reason background commentary should yield right now, or `null`
- * if the commentary provider's quota is clear for a background batch.
+ * Determines whether background commentary or innings summaries must defer
+ * to preserve quota and responsiveness for interactive chat moderation & Q&A.
  */
-export function getCommentaryYieldReason(now = Date.now(), commentaryProvider = null) {
-  const provider = commentaryProvider || getActiveAIConfig('commentary').provider;
-  const st = getProviderState(provider);
-  if (st.activeInteractiveCount > 0) return 'interactive_active';
-  if (now < st.rateLimitUntil) return 'shared_rate_limit_cooldown';
+export function getBackgroundQuotaSkipReason(now = Date.now(), { skipQuietWindow = false } = {}) {
+  if (activeInteractiveCount > 0) return 'interactive_active';
+  if (now < rateLimitUntil) return 'rate_limit_cooldown';
   if (
-    st.lastInteractiveFinishedAt > 0 &&
-    now - st.lastInteractiveFinishedAt < INTERACTIVE_QUIET_WINDOW_MS
+    !skipQuietWindow &&
+    lastInteractiveFinishedAt > 0 &&
+    now - lastInteractiveFinishedAt < INTERACTIVE_QUIET_WINDOW_MS
   ) {
     return 'interactive_quiet_window';
+  }
+
+  const env = getEnv();
+  if (quotaSnapshot) {
+    const reqActive =
+      quotaSnapshot.resetRequestsAtMs === null || now < quotaSnapshot.resetRequestsAtMs;
+    const tokActive =
+      quotaSnapshot.resetTokensAtMs === null || now < quotaSnapshot.resetTokensAtMs;
+
+    if (
+      reqActive &&
+      quotaSnapshot.remainingRequests !== null &&
+      quotaSnapshot.remainingRequests <= env.AI_INTERACTIVE_RESERVE_RPD
+    ) {
+      return 'interactive_quota_reserved';
+    }
+    if (
+      tokActive &&
+      quotaSnapshot.remainingTokens !== null &&
+      quotaSnapshot.remainingTokens <= env.AI_INTERACTIVE_RESERVE_TPM
+    ) {
+      return 'interactive_token_reserved';
+    }
   }
   return null;
 }
 
-export function shouldYieldCommentary(now = Date.now(), commentaryProvider = null) {
-  return getCommentaryYieldReason(now, commentaryProvider) !== null;
+export function getCommentaryYieldReason(now = Date.now()) {
+  return getBackgroundQuotaSkipReason(now);
 }
 
-export function syncProviderRateLimitUntil(provider, untilMs) {
+export function shouldYieldCommentary(now = Date.now()) {
+  return getBackgroundQuotaSkipReason(now) !== null;
+}
+
+export function syncRateLimitUntil(untilMs) {
   if (!Number.isFinite(untilMs) || untilMs <= Date.now()) return;
-  const st = getProviderState(provider);
-  st.rateLimitUntil = Math.max(st.rateLimitUntil, untilMs);
+  rateLimitUntil = Math.max(rateLimitUntil, untilMs);
 }
 
-export function clearProviderRateLimit(provider) {
-  const st = getProviderState(provider);
-  st.rateLimitUntil = 0;
+export function clearRateLimit() {
+  rateLimitUntil = 0;
 }
 
-export function isProviderCoolingDown(provider, now = Date.now()) {
-  return now < getProviderState(provider).rateLimitUntil;
+export function isRateLimitCoolingDown(now = Date.now()) {
+  return now < rateLimitUntil;
 }
 
-function noteRateLimit(provider, retryAfterSeconds = null) {
-  const st = getProviderState(provider);
+function noteRateLimit(retryAfterSeconds = null) {
   const rawMs =
     Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
       ? retryAfterSeconds * 1000
@@ -134,12 +208,11 @@ function noteRateLimit(provider, retryAfterSeconds = null) {
     SHARED_RATE_LIMIT_MIN_COOLDOWN_MS,
     Math.min(SHARED_RATE_LIMIT_MAX_COOLDOWN_MS, Math.round(rawMs))
   );
-  st.rateLimitUntil = Math.max(st.rateLimitUntil, Date.now() + boundedMs);
+  rateLimitUntil = Math.max(rateLimitUntil, Date.now() + boundedMs);
 }
 
 /**
- * Allows isolated automated tests (`NODE_ENV === 'test'`) to inject a
- * deterministic mock provider without ever risking production bypass.
+ * Test-only helpers strictly restricted to `NODE_ENV === 'test'`.
  */
 export function setAIProviderOverride(handler) {
   if (process.env.NODE_ENV !== 'test') {
@@ -150,14 +223,21 @@ export function setAIProviderOverride(handler) {
 
 export function resetAIProviderOverride() {
   testProviderOverride = null;
-  resetPriorityState();
+  resetRuntimeState();
 }
 
 export function resetAIPriorityStateForTests() {
   if (process.env.NODE_ENV !== 'test') {
     throw new Error('AI priority reset is strictly restricted to NODE_ENV=test.');
   }
-  resetPriorityState();
+  resetRuntimeState();
+}
+
+export function setQuotaSnapshotForTests(snapshot) {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('Quota snapshot override is strictly restricted to NODE_ENV=test.');
+  }
+  quotaSnapshot = snapshot;
 }
 
 function scrubSecretText(raw, apiKey) {
@@ -167,43 +247,27 @@ function scrubSecretText(raw, apiKey) {
   }
   text = text
     .replace(/gsk_[A-Za-z0-9._-]+/g, '[REDACTED]')
-    .replace(/AQ\.[A-Za-z0-9._-]+/g, '[REDACTED]')
-    .replace(/AIza[A-Za-z0-9_-]{16,}/g, '[REDACTED]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
   return text.slice(0, 160);
-}
-
-function parseRetryAfterHeader(value) {
-  if (!value) return null;
-  const num = Number(String(value).trim());
-  if (Number.isFinite(num) && num > 0) return num;
-  return null;
 }
 
 async function parseProviderError(res, apiKey) {
   let statusText = '';
   let errorCode = null;
   let reason = '';
-  let retryAfterSeconds = parseRetryAfterHeader(res.headers?.get?.('retry-after'));
+  const retryAfterSeconds =
+    parseDurationSeconds(res.headers?.get?.('retry-after')) ||
+    parseDurationSeconds(res.headers?.get?.('x-ratelimit-reset-requests'));
 
   try {
     const rawBody = (await res.text()).slice(0, 2000);
     if (rawBody) {
       const parsed = JSON.parse(rawBody);
       const errObj = parsed?.error || parsed;
-      if (typeof errObj?.status === 'string') statusText = errObj.status.slice(0, 64);
+      if (typeof errObj?.type === 'string') statusText = errObj.type.slice(0, 64);
+      else if (typeof errObj?.status === 'string') statusText = errObj.status.slice(0, 64);
       if (errObj?.code !== undefined) errorCode = String(errObj.code).slice(0, 32);
       if (typeof errObj?.message === 'string') reason = scrubSecretText(errObj.message, apiKey);
-      if (!retryAfterSeconds && Array.isArray(errObj?.details)) {
-        const retryInfo = errObj.details.find(
-          (d) => typeof d?.retryDelay === 'string' || String(d?.['@type'] || '').includes('RetryInfo')
-        );
-        const match = /^(\d+(?:\.\d+)?)s$/i.exec(String(retryInfo?.retryDelay || '').trim());
-        if (match) {
-          const parsedDelay = Number(match[1]);
-          if (Number.isFinite(parsedDelay) && parsedDelay > 0) retryAfterSeconds = parsedDelay;
-        }
-      }
     }
   } catch {
     // Non-JSON or unreadable error body — rely on HTTP status only.
@@ -212,9 +276,9 @@ async function parseProviderError(res, apiKey) {
   return { statusText, errorCode, reason, retryAfterSeconds };
 }
 
-function logSanitizedProviderError({ provider, model, channel, httpStatus, info }) {
+function logSanitizedProviderError({ model, channel, httpStatus, info }) {
   const parts = [
-    `[ai] provider=${provider}`,
+    `[ai] provider=${GROQ_PROVIDER}`,
     `model=${model}`,
     `channel=${channel}`,
     `httpStatus=${httpStatus}`,
@@ -282,31 +346,17 @@ async function withConcurrencySlot(channel, maxConcurrency, fn) {
   }
 }
 
-export function getActiveAIConfig(channel = 'interactive') {
+export function getActiveAIConfig() {
   const env = getEnv();
-  const baseProvider = env.AI_PROVIDER || 'gemini';
-  const baseModel = env.AI_MODEL?.trim() || DEFAULT_MODELS[baseProvider] || DEFAULT_MODELS.gemini;
-  const baseKey = env.AI_API_KEY?.trim() || '';
-
-  const isCommentary = channel === 'commentary';
-  const overrideProvider = isCommentary ? env.AI_COMMENTARY_PROVIDER : env.AI_INTERACTIVE_PROVIDER;
-  const overrideKey = (isCommentary ? env.AI_COMMENTARY_API_KEY : env.AI_INTERACTIVE_API_KEY)?.trim() || '';
-  const overrideModel = (isCommentary ? env.AI_COMMENTARY_MODEL : env.AI_INTERACTIVE_MODEL)?.trim() || '';
-
-  const provider = overrideProvider || baseProvider;
-  // Never fall back to a base provider's API key when the channel switches to a different provider
-  const apiKey = overrideKey || (provider === baseProvider ? baseKey : '');
-  const model =
-    overrideModel ||
-    (provider === baseProvider ? baseModel : DEFAULT_MODELS[provider] || DEFAULT_MODELS.gemini);
-
   return {
-    provider,
-    model,
-    apiKey,
+    provider: GROQ_PROVIDER,
+    model: env.AI_MODEL?.trim() || DEFAULT_GROQ_MODEL,
+    apiKey: env.AI_API_KEY?.trim() || '',
     timeoutMs: env.AI_TIMEOUT_MS || 8000,
     maxConcurrency: env.AI_MAX_CONCURRENCY || 10,
     commentaryMaxConcurrency: env.AI_COMMENTARY_CONCURRENCY || 1,
+    interactiveReserveRpd: env.AI_INTERACTIVE_RESERVE_RPD,
+    interactiveReserveTpm: env.AI_INTERACTIVE_RESERVE_TPM,
   };
 }
 
@@ -319,13 +369,13 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   } catch (err) {
     if (err?.name === 'AbortError') {
       throw new AppError(
-        'AI moderation timed out. Please try again.',
+        'AI service timed out. Please try again.',
         503,
         'MODERATION_TIMEOUT'
       );
     }
     throw new AppError(
-      'Unable to reach AI moderation service. Please try again.',
+      'Unable to reach AI service. Please try again.',
       503,
       'MODERATION_UNAVAILABLE'
     );
@@ -334,100 +384,18 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   }
 }
 
-async function callGemini({
+async function callGroq({
   apiKey,
   model,
   channel = 'interactive',
-  systemPrompt,
-  userPrompt,
-  responseSchema,
-  timeoutMs,
-  temperature = 0,
-  maxOutputTokens = 200,
-}) {
-  // Pass API key via header (NOT query string) so it never leaks in HTTP logs
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent`;
-
-  const body = {
-    systemInstruction: {
-      parts: [{ text: systemPrompt }],
-    },
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: userPrompt }],
-      },
-    ],
-    generationConfig: {
-      temperature,
-      maxOutputTokens,
-      responseMimeType: 'application/json',
-      ...(responseSchema ? { responseSchema } : {}),
-    },
-  };
-
-  const res = await fetchWithTimeout(
-    endpoint,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify(body),
-    },
-    timeoutMs
-  );
-
-  if (!res.ok) {
-    const info = await parseProviderError(res, apiKey);
-    logSanitizedProviderError({
-      provider: 'gemini',
-      model,
-      channel,
-      httpStatus: res.status,
-      info,
-    });
-    throw buildProviderHttpError({ httpStatus: res.status, info });
-  }
-
-  const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (typeof text !== 'string' || !text.trim()) {
-    throw new AppError(
-      'AI provider returned an empty response.',
-      503,
-      'AI_INVALID_RESPONSE'
-    );
-  }
-  const usageMeta = data.usageMetadata || {};
-  return {
-    text,
-    usage: {
-      promptTokens: usageMeta.promptTokenCount || 0,
-      outputTokens: usageMeta.candidatesTokenCount || 0,
-    },
-  };
-}
-
-async function callOpenAICompatible({
-  url,
-  provider = 'openai-compatible',
-  channel = 'interactive',
-  apiKey,
-  model,
   systemPrompt,
   userPrompt,
   responseSchema = null,
   timeoutMs,
   temperature = 0,
   maxOutputTokens = 200,
-  extraHeaders = {},
 }) {
-  const isGroqReasoning = provider === 'groq' && /^openai\/gpt-oss-/i.test(model);
-  const stdSchema = provider === 'groq' ? toStandardJsonSchema(responseSchema) : null;
+  const stdSchema = toStandardJsonSchema(responseSchema);
   const responseFormat = stdSchema
     ? {
         type: 'json_schema',
@@ -439,6 +407,7 @@ async function callOpenAICompatible({
       }
     : { type: 'json_object' };
 
+  const isReasoningModel = /^openai\/gpt-oss-/i.test(model);
   const requestBody = {
     model,
     temperature,
@@ -449,35 +418,34 @@ async function callOpenAICompatible({
     ],
   };
 
-  if (isGroqReasoning) {
+  if (isReasoningModel) {
     // Reasoning models count internal thinking tokens against max_completion_tokens;
     // low effort keeps moderation/Q&A fast and prevents empty truncated content.
     requestBody.reasoning_effort = 'low';
     requestBody.max_completion_tokens = Math.max(maxOutputTokens, REASONING_MIN_COMPLETION_TOKENS);
-  } else if (provider === 'groq') {
-    requestBody.max_completion_tokens = maxOutputTokens;
   } else {
-    requestBody.max_tokens = maxOutputTokens;
+    requestBody.max_completion_tokens = maxOutputTokens;
   }
 
   const res = await fetchWithTimeout(
-    url,
+    GROQ_CHAT_COMPLETIONS_URL,
     {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
-        ...extraHeaders,
       },
       body: JSON.stringify(requestBody),
     },
     timeoutMs
   );
 
+  // Capture live Groq rate-limit headers on BOTH success and 429 responses
+  captureQuotaHeaders(res.headers);
+
   if (!res.ok) {
     const info = await parseProviderError(res, apiKey);
     logSanitizedProviderError({
-      provider,
       model,
       channel,
       httpStatus: res.status,
@@ -505,9 +473,8 @@ async function callOpenAICompatible({
 }
 
 /**
- * Invokes the configured LLM provider with strict structured JSON output,
- * channel-isolated concurrency, interactive priority tracking, timeout
- * protection, and bounded exponential backoff retries on transient errors.
+ * Invokes Groq with strict structured JSON output, interactive priority tracking,
+ * live quota header capture, timeout protection, and bounded retry backoff.
  */
 export async function generateStructuredJSON({
   systemPrompt,
@@ -519,12 +486,11 @@ export async function generateStructuredJSON({
   timeoutMs = null,
   retryDelaysMs = INTERACTIVE_RETRY_DELAYS_MS,
 }) {
-  const config = getActiveAIConfig(channel);
+  const config = getActiveAIConfig();
   const effectiveTimeoutMs = timeoutMs ?? config.timeoutMs;
   const limit =
     channel === 'commentary' ? config.commentaryMaxConcurrency : config.maxConcurrency;
   const isInteractive = channel !== 'commentary';
-  const providerState = getProviderState(config.provider);
 
   const executeWithRetries = async (invokeOnce, startedAt) => {
     const maxRetries = isInteractive ? retryDelaysMs.length : 0;
@@ -533,7 +499,7 @@ export async function generateStructuredJSON({
         return await invokeOnce();
       } catch (err) {
         if (err?.providerStatus === 429 || err?.code === 'AI_RATE_LIMITED') {
-          noteRateLimit(config.provider, err?.retryAfterSeconds);
+          noteRateLimit(err?.retryAfterSeconds);
         }
         const elapsedMs = Date.now() - startedAt;
         if (
@@ -556,7 +522,7 @@ export async function generateStructuredJSON({
 
   if (testProviderOverride) {
     return withConcurrencySlot(channel, limit, async () => {
-      if (isInteractive) providerState.activeInteractiveCount += 1;
+      if (isInteractive) activeInteractiveCount += 1;
       const startedAt = Date.now();
       try {
         const raw = await executeWithRetries(
@@ -581,86 +547,40 @@ export async function generateStructuredJSON({
         };
       } finally {
         if (isInteractive) {
-          providerState.activeInteractiveCount = Math.max(
-            0,
-            providerState.activeInteractiveCount - 1
-          );
-          providerState.lastInteractiveFinishedAt = Date.now();
+          activeInteractiveCount = Math.max(0, activeInteractiveCount - 1);
+          lastInteractiveFinishedAt = Date.now();
         }
       }
     });
   }
 
   if (!config.apiKey) {
-    const keyVar =
-      channel === 'commentary' ? 'AI_COMMENTARY_API_KEY / AI_API_KEY' : 'AI_INTERACTIVE_API_KEY / AI_API_KEY';
     throw new AppError(
-      `AI service is not configured for ${config.provider}. Set ${keyVar} in server/.env.`,
+      'Groq AI service is not configured on this server. Set AI_API_KEY in server/.env.',
       503,
       'MODERATION_NOT_CONFIGURED'
     );
   }
 
   return withConcurrencySlot(channel, limit, async () => {
-    const invokeOnce = () => {
-      if (config.provider === 'gemini') {
-        return callGemini({
-          apiKey: config.apiKey,
-          model: config.model,
-          channel,
-          systemPrompt,
-          userPrompt,
-          responseSchema,
-          timeoutMs: effectiveTimeoutMs,
-          temperature,
-          maxOutputTokens,
-        });
-      }
-      if (config.provider === 'groq') {
-        return callOpenAICompatible({
-          url: 'https://api.groq.com/openai/v1/chat/completions',
-          provider: 'groq',
-          channel,
-          apiKey: config.apiKey,
-          model: config.model,
-          systemPrompt,
-          userPrompt,
-          responseSchema,
-          timeoutMs: effectiveTimeoutMs,
-          temperature,
-          maxOutputTokens,
-        });
-      }
-      if (config.provider === 'openrouter') {
-        return callOpenAICompatible({
-          url: 'https://openrouter.ai/api/v1/chat/completions',
-          provider: 'openrouter',
-          channel,
-          apiKey: config.apiKey,
-          model: config.model,
-          systemPrompt,
-          userPrompt,
-          responseSchema,
-          timeoutMs: effectiveTimeoutMs,
-          temperature,
-          maxOutputTokens,
-          extraHeaders: {
-            'HTTP-Referer': 'https://krikbuzz-live.local',
-            'X-Title': 'Krikbuzz Live',
-          },
-        });
-      }
-      throw new AppError(
-        `Unsupported AI provider: ${config.provider}`,
-        503,
-        'MODERATION_NOT_CONFIGURED'
-      );
-    };
-
-    if (isInteractive) providerState.activeInteractiveCount += 1;
+    if (isInteractive) activeInteractiveCount += 1;
     const startedAt = Date.now();
     try {
-      const result = await executeWithRetries(invokeOnce, startedAt);
+      const result = await executeWithRetries(
+        () =>
+          callGroq({
+            apiKey: config.apiKey,
+            model: config.model,
+            channel,
+            systemPrompt,
+            userPrompt,
+            responseSchema,
+            timeoutMs: effectiveTimeoutMs,
+            temperature,
+            maxOutputTokens,
+          }),
+        startedAt
+      );
       return {
         rawText: result.text,
         provider: config.provider,
@@ -669,11 +589,8 @@ export async function generateStructuredJSON({
       };
     } finally {
       if (isInteractive) {
-        providerState.activeInteractiveCount = Math.max(
-          0,
-          providerState.activeInteractiveCount - 1
-        );
-        providerState.lastInteractiveFinishedAt = Date.now();
+        activeInteractiveCount = Math.max(0, activeInteractiveCount - 1);
+        lastInteractiveFinishedAt = Date.now();
       }
     }
   });
