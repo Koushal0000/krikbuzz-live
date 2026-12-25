@@ -135,12 +135,22 @@ npm --prefix server run admin:provision
 
 At a `2500ms` cadence, the simulator generates ~**34,560 deliveries/day** (~**1.38 million** over ~40 days through January 31, 2027). Do **not** configure a TTL index that drops deliveries required for replay. See `ARCHITECTURE.md` for measured document size estimates, index overhead, and Atlas tier guidance.
 
-## Known Limitations & Performance Plan (Post-M7.6.2)
+## Known Limitations & Verified Production Status (Submission Freeze — M8.3)
 
-- **Confirmed regional latency bottleneck (Oregon ↔ Mumbai):** Production Render (`Oregon US-West`) ↔ MongoDB Atlas (`AWS Mumbai ap-south-1`) cross-region RTT (~220 ms/round trip) produced **`2,409.86 ms` avg / `4,644 ms` p95 / `7,108 ms` max** across 50 WSS clients (delivery correctness was `1,250/1,250`, zero loss/dupes/OOO; local India→Atlas was `299.26 ms` avg). M7.6.2 removed the redundant `Match.exists` query and batched prediction settlement via `Prediction.bulkWrite()`, plus added honest `perfMetrics.js` & `broadcastAt` diagnostics. Moving Render Free to **Singapore** (closest Render region to Mumbai) is the planned next zero-cost step to bring latency below `1,000 ms`.
+- **Latest production deployment (Dec 25, 2026):**
+  - **Frontend (Vercel Hobby):** `https://krikbuzz-live-eight-psi.vercel.app` (`dd598f9`)
+  - **Backend (Render Free, Oregon US-West):** `https://krikbuzz-live-qnc1.onrender.com` (`fb050f1` / `dd598f9`, `broadcastAt` live)
+  - **Database (MongoDB Atlas M0, AWS Mumbai `ap-south-1`):** 3-node replica set with ACID transactions
+- **Measured 50-client production WSS metrics (post-`fb050f1`, Oregon ↔ Mumbai):**
+  - **Correctness:** `50/50` connected, `650/650` expected deliveries, **`0` missing / `0` duplicates / `0` out-of-order**, reconnect storm `12/12` (`60` replayed, `0` loss).
+  - **Simulator cadence:** avg **`2,500 ms`** (`2,499–2,502 ms`, `over3000ms: 0`).
+  - **Post-commit broadcast latency (`receivedAt − broadcastAt`):** avg **`29.66 ms`**, p50 **`14 ms`**, p95 **`66 ms`**, max **`473 ms`**, **`0` over `1,000 ms`**.
+  - **End-to-end latency (`receivedAt − ball.timestamp`):** avg **`1,036.66 ms`** (improved from `1,266.89 ms` pre-`fb050f1`, **−230 ms**), p50 **`985 ms`**, p95 **`1,229 ms`**, max **`1,464 ms`**, **`300/650` (`46.2%`) over `1,000 ms`** due to Oregon ↔ Mumbai cross-region RTT. Co-locating Render closest to Mumbai (Singapore) would reduce this further.
 - **Render Free idle sleeping:** Free Web Services sleep after **15 minutes** without inbound HTTP traffic (pausing the simulator, ~30–60s cold start).
-- **Atlas M0 Free (`512 MB`) storage limit:** At `2,500 ms` cadence (`34,560 balls/day`, measured avg `1,111 B` BSON on Atlas), logical growth is `36.62 MB/day` (`~1.39 GB` logical / `568–833 MB` estimated compressed disk + indexes over 38 days through Jan 31, 2027).
-- **Gemini free-tier burst quotas:** Verified live on `gemini-3.5-flash-lite` (no paid billing); occasional transient `503 AI_RATE_LIMITED` spikes fail closed cleanly. Exact RPM/RPD/TPM limits must be verified in Google AI Studio.
+- **Atlas M0 Free (`512 MB`) logical quota constraint:** Atlas M0 enforces its `512 MB` limit on **uncompressed logical BSON (`dataSize`) + indexes (`indexSize`)**, *not* compressed physical disk. At measured `1,115 B/ball` + `~65–87 B/ball` indexes (`3.60 MB / 512 MB` used at `2,699` balls):
+  - **24/7 continuous simulation (`34,560 balls/day`):** burns `~38.9–39.6 MB/day` → **`~1,442–1,468 MB` over 37 days** (exhausts `512 MB` in **~13 days / ~Jan 7, 2027**). **Continuous 24/7 sustainability through Jan 31, 2027 is NOT guaranteed on Atlas M0.**
+  - **Actual observed duty cycle (`~3,668 balls/day` incl. idle sleep):** burns `~4.2 MB/day` → **`~162 MB` over 37 days** (fits inside `512 MB` only when Render sleeps off-peak).
+- **Gemini free-tier burst quotas:** Verified live on `gemini-3.5-flash-lite` (no paid billing; `97%` recent commentary coverage in steady state). Occasional transient `503 AI_RATE_LIMITED` spikes fail closed cleanly. Exact RPM/RPD/TPM limits must be verified in Google AI Studio.
 - **LLM grounding validation boundary:** Ask the Match validates schema, exact cited `evidenceIds`, HTML safety, and deterministic numerical tokens (`hasUnsupportedNumericalClaim`), catching obvious invented stats without mathematically guaranteeing zero subtle hallucinations.
 - **Single-process scaling & cricket simplification:** WebSocket hub, simulator, `withMatchLock`, `SlidingWindowChatLimiter`, and `CommentaryWorker` run in one Node process (see `ARCHITECTURE.md` for Redis scaling notes). Wides and no-balls use the documented 1-run extra model without additional running.
 - **Known test timing note:** Under heavy parallel CPU contention (`npm test` + concurrent lint), `server/tests/chat.integration.test.js` line 323 (`expect(ballDurationMs).toBeLessThan(250)`) once measured `253 ms` (3 ms jitter). The strict `< 250 ms` assertion is intentionally preserved; rerun standalone if triggered.

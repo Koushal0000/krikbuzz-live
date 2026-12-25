@@ -352,7 +352,11 @@ GET /api/matches/demo/leaderboard?scope=all&limit=50
 - **`ball.timestamp` remains untouched.** An honest post-commit `broadcastAt` ISO timestamp is attached **only** to the live WebSocket frame immediately prior to `matchEventBus.publishBall()` (not persisted to MongoDB, zero BSON bloat, fully backward compatible).
 - `server/scripts/loadTest.js` reports end-to-end latency, post-commit broadcast latency, per-`seq` fan-out spread, HTTP `Date` clock offset + uncertainty, `over1000ms`, and simulator `over3000ms` separately.
 
-### Confirmed Regional Bottleneck & Planned Singapore Migration
+### Confirmed Regional Bottleneck & Verified M8.2 Production Results
 - **Current production topology:** Render Free **Oregon (US West)** ↔ MongoDB Atlas **AWS Mumbai (`ap-south-1`)**.
-- **Measured 50-client evidence:** WebSocket fan-out spread was only **`2–32 ms`** in steady state, proving `ws` broadcasting is not the bottleneck. The `1,322 ms` single-ball floor (`2,409.86 ms` avg / `4,644 ms` p95 / `7,108 ms` max across 50 clients) stems from ~5 sequential cross-region round trips (`~220 ms` each) plus Render Free `0.1 CPU` tail spikes.
-- **Planned zero-cost fix:** Move the Render Free Web Service to **Singapore** (closest Render region to AWS Mumbai, without migrating the Atlas database) and re-run `npm run test:load` against the live WSS endpoint.
+- **Verified post-`fb050f1` 50-client WSS results (30s):** `50/50` connected, `650/650` deliveries, `0` missing/duplicates/out-of-order, reconnect storm `12/12` (`60` replayed, `0` loss), simulator avg **`2,500 ms`** (`over3000ms: 0`).
+  - **Post-commit broadcast latency (`receivedAt − broadcastAt`):** avg **`29.66 ms`**, p50 **`14 ms`**, p95 **`66 ms`**, max **`473 ms`**, **`0` over `1,000 ms`**.
+  - **End-to-end latency (`receivedAt − ball.timestamp`):** avg **`1,036.66 ms`** (down from `1,266.89 ms` pre-`fb050f1`, **−230 ms**), p50 **`985 ms`**, p95 **`1,229 ms`**, max **`1,464 ms`**, **`300/650` (`46.2%`) over `1,000 ms`** — remaining gap is Oregon ↔ Mumbai cross-region RTT.
+  - **Fan-out spread (`50` clients):** avg **`74 ms`**, p50 **`5 ms`**, max **`427 ms`**.
+- **Render Free idle sleep & Atlas M0 quota reality:** Render Free sleeps after **15 minutes** idle (~30–60s cold start). Atlas M0 enforces its **`512 MB`** limit on **uncompressed logical BSON (`dataSize`) + `indexSize`** (`3.60 MB / 512 MB` at `2,699` balls). Continuous 24/7 `2.5s` cadence (`~38.9–39.6 MB/day`) would exhaust M0 in **~13 days (~Jan 7, 2027)** — 24/7 sustainability through Jan 31, 2027 is **not guaranteed** on M0; only the sleep-interrupted observed duty cycle (`~3,668 balls/day` → `~162 MB` over 37 days) fits within `512 MB`.
+- **Optional zero-cost follow-up:** Moving Render Free to **Singapore** (closest Render region to AWS Mumbai, no Atlas migration) eliminates the remaining Oregon ↔ Mumbai RTT gap.
