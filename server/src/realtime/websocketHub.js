@@ -1,6 +1,7 @@
 import { WebSocketServer } from 'ws';
 import { Match } from '../models/Match.js';
 import { matchEventBus } from '../services/matchEventBus.js';
+import { performance, recordFanoutPerf } from '../services/perfMetrics.js';
 import { ConnectionRegistry } from './connectionRegistry.js';
 import {
   DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -101,6 +102,7 @@ export function attachWebSocketServer(
     const subscribers = registry.getByMatch(ballEvent.matchId);
     if (!subscribers || subscribers.size === 0) return;
 
+    const fanoutStart = performance.now();
     const serialized = JSON.stringify(ballEvent);
 
     // Copy reference list so removals during iteration never skip neighbors
@@ -137,6 +139,8 @@ export function attachWebSocketServer(
       entry.ws.send(serialized);
       entry.lastSentSeq = ballEvent.seq;
     }
+
+    recordFanoutPerf(performance.now() - fanoutStart);
   };
 
   /**

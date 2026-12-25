@@ -1,6 +1,7 @@
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import mongoose from 'mongoose';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import { connectDB, disconnectDB } from '../src/config/db.js';
 import { resetEnvCache } from '../src/config/env.js';
@@ -10,6 +11,8 @@ import { Match } from '../src/models/Match.js';
 import { User } from '../src/models/User.js';
 import { ensureDemoMatch } from '../src/services/match.service.js';
 import { matchEventBus } from '../src/services/matchEventBus.js';
+import * as matchSync from '../src/services/matchSync.js';
+import { getPerfSummary, resetPerfMetrics } from '../src/services/perfMetrics.js';
 import { MatchSimulator, simulateOneDelivery } from '../src/services/simulator.service.js';
 
 let replSet;
@@ -316,5 +319,77 @@ describe('Transactions, event bus & restart continuity', () => {
     expect(stats.count).toBeGreaterThanOrEqual(3);
     // Cadence remains comfortably under 300ms for a 150ms target
     expect(stats.maxMs).toBeLessThan(500);
+  });
+
+  it('rejects missing match with 404 without redundant Match.exists on both TX and standalone paths', async () => {
+    const existsSpy = vi.spyOn(Match, 'exists');
+    try {
+      await expect(
+        simulateOneDelivery({ matchId: 'does-not-exist', forcedOutcome: buildOutcome('dot') })
+      ).rejects.toMatchObject({ statusCode: 404, code: 'MATCH_NOT_FOUND' });
+
+      // Standalone dev compatibility path
+      vi.spyOn(matchSync, 'supportsTransactions').mockResolvedValueOnce(false);
+      await expect(
+        simulateOneDelivery({ matchId: 'does-not-exist', forcedOutcome: buildOutcome('dot') })
+      ).rejects.toMatchObject({ statusCode: 404, code: 'MATCH_NOT_FOUND' });
+
+      expect(existsSpy).not.toHaveBeenCalled();
+
+      // Standalone dev delivery still commits & emits broadcastAt
+      vi.spyOn(matchSync, 'supportsTransactions').mockResolvedValueOnce(false);
+      const res = await simulateOneDelivery({
+        matchId: 'demo',
+        forcedOutcome: buildOutcome('single'),
+      });
+      expect(res.ball.seq).toBe(1);
+      expect(res.ball.totalRuns).toBe(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('tracks transaction retries, monotonic perf metrics, and honest post-commit broadcastAt without persisting it', async () => {
+    resetPerfMetrics();
+    const published = [];
+    const unsub = matchEventBus.onBall((e) => published.push(e));
+    let injected = false;
+    const originalTimestamp = new Date('2026-12-25T10:00:00.000Z');
+
+    try {
+      const res = await simulateOneDelivery({
+        matchId: 'demo',
+        forcedOutcome: buildOutcome('four'),
+        timestamp: originalTimestamp,
+        beforeCommitHook: async () => {
+          if (!injected) {
+            injected = true;
+            const transient = new mongoose.mongo.MongoError('Transient write conflict');
+            transient.addErrorLabel('TransientTransactionError');
+            throw transient;
+          }
+        },
+      });
+
+      expect(injected).toBe(true);
+      expect(res.ball.seq).toBe(1);
+      expect(published).toHaveLength(1);
+      // Original ball.timestamp MUST remain untouched
+      expect(published[0].timestamp).toBe(originalTimestamp.toISOString());
+      // Live WS event carries post-commit broadcastAt
+      expect(typeof published[0].broadcastAt).toBe('string');
+      // MongoDB Ball document MUST NOT store broadcastAt
+      const stored = await Ball.findOne({ matchId: 'demo', seq: 1 }).lean();
+      expect(stored.broadcastAt).toBeUndefined();
+
+      const perf = getPerfSummary();
+      expect(perf.totalDeliveries).toBe(1);
+      expect(perf.totalTxRetries).toBeGreaterThanOrEqual(1);
+      expect(perf.txDurationMs.max).toBeGreaterThan(0);
+      expect(perf.endToEndMs.max).toBeGreaterThan(0);
+      expect(perf.eventLoopDelay.available).toBe(true);
+    } finally {
+      unsub();
+    }
   });
 });

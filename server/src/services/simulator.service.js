@@ -18,6 +18,7 @@ import {
   supportsTransactions,
   withMatchLock,
 } from './matchSync.js';
+import { performance, recordDeliveryPerf } from './perfMetrics.js';
 import {
   publishPostSettlementEvents,
   settleCompletedOver,
@@ -49,11 +50,11 @@ export async function simulateOneDelivery({
   timestamp = new Date(),
   beforeCommitHook = null,
 } = {}) {
+  const entryStart = performance.now();
+
   return withMatchLock(matchId, async () => {
-    const exists = await Match.exists({ matchId });
-    if (!exists) {
-      throw new AppError(`Match not found: ${matchId}`, 404, 'MATCH_NOT_FOUND');
-    }
+    const lockAcquiredAt = performance.now();
+    const lockWaitMs = lockAcquiredAt - entryStart;
 
     const useTx = await supportsTransactions();
     const env = getEnv();
@@ -63,6 +64,10 @@ export async function simulateOneDelivery({
     let transition = null;
     let prevWindow = null;
     let nextWindow = null;
+    let scoringMs = 0;
+    let settlementMs = 0;
+    let txAttempts = 0;
+    let txDurationMs = 0;
     let settlementInfo = {
       settledCount: 0,
       voidedCount: 0,
@@ -74,6 +79,7 @@ export async function simulateOneDelivery({
     };
 
     const runSettlementIfNeeded = async (applied, session) => {
+      const sStart = performance.now();
       const info = {
         settledCount: 0,
         voidedCount: 0,
@@ -113,22 +119,29 @@ export async function simulateOneDelivery({
         info.voidedCount = voided.voidedCount;
       }
 
+      settlementMs += performance.now() - sStart;
       return info;
     };
 
+    const txStart = performance.now();
     if (useTx) {
       const session = await mongoose.startSession();
       try {
         await session.withTransaction(async () => {
+          txAttempts += 1;
+          // Match existence is validated authoritatively inside the transaction
+          // (eliminates the redundant pre-transaction `Match.exists` round trip).
           const matchDoc = await Match.findOne({ matchId }).session(session);
           if (!matchDoc) {
             throw new AppError(`Match not found: ${matchId}`, 404, 'MATCH_NOT_FOUND');
           }
 
+          const scoreStart = performance.now();
           const currentState = isPlainState(matchDoc);
           prevWindow = getPredictionWindow(currentState);
           const outcome = forcedOutcome || generateDeliveryOutcome(currentState, rng);
           const applied = applyDelivery(currentState, outcome, { timestamp });
+          scoringMs += performance.now() - scoreStart;
 
           const [createdBall] = await Ball.create([applied.ballEvent], { session });
 
@@ -153,6 +166,7 @@ export async function simulateOneDelivery({
           transition = applied.transition;
         });
       } finally {
+        txDurationMs = performance.now() - txStart;
         await session.endSession();
       }
     } else {
@@ -171,15 +185,18 @@ export async function simulateOneDelivery({
         );
       }
 
+      txAttempts = 1;
       const matchDoc = await Match.findOne({ matchId });
       if (!matchDoc) {
         throw new AppError(`Match not found: ${matchId}`, 404, 'MATCH_NOT_FOUND');
       }
 
+      const scoreStart = performance.now();
       const currentState = isPlainState(matchDoc);
       prevWindow = getPredictionWindow(currentState);
       const outcome = forcedOutcome || generateDeliveryOutcome(currentState, rng);
       const applied = applyDelivery(currentState, outcome, { timestamp });
+      scoringMs = performance.now() - scoreStart;
 
       const createdBall = await Ball.create(applied.ballEvent);
       try {
@@ -205,6 +222,8 @@ export async function simulateOneDelivery({
         // Compensating rollback removes the inserted ball if match update fails
         await Ball.deleteOne({ matchId, seq: createdBall.seq }).catch(() => {});
         throw err;
+      } finally {
+        txDurationMs = performance.now() - txStart;
       }
 
       // On standalone local dev MongoDB, settle right after match update commits.
@@ -215,8 +234,24 @@ export async function simulateOneDelivery({
       });
     }
 
-    // Side effects strictly AFTER persistence succeeds
-    matchEventBus.publishBall(committedBall);
+    // Side effects strictly AFTER persistence succeeds.
+    // Attach honest post-commit `broadcastAt` strictly on the live WS event
+    // without modifying immutable `ball.timestamp` or bloating MongoDB documents.
+    const pubStart = performance.now();
+    const liveEvent = { ...committedBall, broadcastAt: new Date().toISOString() };
+    matchEventBus.publishBall(liveEvent);
+    const publishMs = performance.now() - pubStart;
+
+    recordDeliveryPerf({
+      seq: committedBall.seq,
+      lockWaitMs,
+      scoringMs,
+      txDurationMs,
+      txRetries: Math.max(0, txAttempts - 1),
+      settlementMs,
+      publishMs,
+      endToEndMs: performance.now() - entryStart,
+    });
 
     // Emit non-ball prediction_window whenever eligibility changes
     const windowChanged =

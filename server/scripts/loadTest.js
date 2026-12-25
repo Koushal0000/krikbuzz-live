@@ -25,6 +25,64 @@ function percentile(sorted, p) {
   return Math.round(sorted[idx] * 100) / 100;
 }
 
+function summarize(values) {
+  if (values.length === 0) {
+    return { count: 0, avg: 0, p50: 0, p95: 0, p99: 0, max: 0, over1000ms: 0 };
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const avg = Math.round((sorted.reduce((a, b) => a + b, 0) / sorted.length) * 100) / 100;
+  return {
+    count: sorted.length,
+    avg,
+    p50: percentile(sorted, 50),
+    p95: percentile(sorted, 95),
+    p99: percentile(sorted, 99),
+    max: Math.round(sorted[sorted.length - 1] * 100) / 100,
+    over1000ms: sorted.filter((ms) => ms > 1000).length,
+  };
+}
+
+/**
+ * Estimates clock offset (`serverMs - localMs`) from HTTP `Date` headers.
+ * HTTP `Date` has 1-second resolution, so uncertainty includes +/-500ms + RTT/2.
+ */
+async function estimateClockOffset() {
+  const samples = [];
+  for (let i = 0; i < 3; i++) {
+    try {
+      const t0 = Date.now();
+      const res = await fetch(`${API_BASE_URL}/api/health`);
+      const t1 = Date.now();
+      const serverDateMs = Date.parse(res.headers.get('date') || '');
+      if (Number.isFinite(serverDateMs)) {
+        const rttMs = t1 - t0;
+        const localMidMs = (t0 + t1) / 2;
+        samples.push({
+          rttMs,
+          offsetMs: Math.round(serverDateMs + 500 - localMidMs),
+          uncertaintyMs: Math.round(500 + rttMs / 2),
+        });
+      }
+    } catch {
+      /* ignore individual probe failures */
+    }
+    await sleep(200);
+  }
+  if (samples.length === 0) {
+    return { available: false, estimatedOffsetMs: null, uncertaintyMs: null, avgRttMs: null };
+  }
+  const avgOffset = Math.round(samples.reduce((a, s) => a + s.offsetMs, 0) / samples.length);
+  const maxUncertainty = Math.max(...samples.map((s) => s.uncertaintyMs));
+  const avgRttMs = Math.round(samples.reduce((a, s) => a + s.rttMs, 0) / samples.length);
+  return {
+    available: true,
+    estimatedOffsetMs: avgOffset,
+    uncertaintyMs: maxUncertainty,
+    avgRttMs,
+    samples: samples.length,
+  };
+}
+
 function buildUrl(since) {
   const url = new URL(TARGET_WS_URL);
   url.searchParams.set('since', String(since));
@@ -43,6 +101,8 @@ function connectClient(id, since, onBall) {
       seen: new Set(),
       liveSeqs: [],
       latencies: [],
+      broadcastLatencies: [],
+      arrivalsBySeq: new Map(),
       duplicates: 0,
       outOfOrder: 0,
       replayedSeqs: [],
@@ -87,9 +147,16 @@ function connectClient(id, since, onBall) {
           state.replayedSeqs.push(msg.seq);
         } else {
           state.liveSeqs.push(msg.seq);
+          state.arrivalsBySeq.set(msg.seq, receivedAt);
           const serverTs = new Date(msg.timestamp).getTime();
           if (Number.isFinite(serverTs)) {
             state.latencies.push(Math.max(0, receivedAt - serverTs));
+          }
+          if (msg.broadcastAt) {
+            const broadcastTs = new Date(msg.broadcastAt).getTime();
+            if (Number.isFinite(broadcastTs)) {
+              state.broadcastLatencies.push(Math.max(0, receivedAt - broadcastTs));
+            }
           }
         }
         onBall?.(state, msg);
@@ -126,6 +193,7 @@ async function closeClients(clients) {
 }
 
 async function runSteadyLoadTest() {
+  const clockSync = await estimateClockOffset();
   const snapRes = await fetch(`${API_BASE_URL}/api/matches/demo`);
   const snap = await snapRes.json();
   const startCursor = snap.match.lastSeq;
@@ -142,10 +210,11 @@ async function runSteadyLoadTest() {
 
   // Reset live tracking window right after ALL clients reach LIVE
   const windowStartSeq = Math.max(...healthy.map((c) => c.lastSeq), startCursor);
-  const ballFirstSeenAt = new Map();
   for (const c of healthy) {
     c.liveSeqs = [];
     c.latencies = [];
+    c.broadcastLatencies = [];
+    c.arrivalsBySeq = new Map();
     c.duplicates = 0;
     c.outOfOrder = 0;
   }
@@ -163,7 +232,6 @@ async function runSteadyLoadTest() {
   const expectedSeqs = [];
   for (let s = windowStartSeq + 1; s <= windowEndSeq; s++) {
     expectedSeqs.push(s);
-    ballFirstSeenAt.set(s, true);
   }
 
   let actualDeliveries = 0;
@@ -171,6 +239,20 @@ async function runSteadyLoadTest() {
   let duplicateCount = 0;
   let outOfOrderCount = 0;
   const allLatencies = [];
+  const allBroadcastLatencies = [];
+  const fanoutSpreads = [];
+
+  for (const seq of expectedSeqs) {
+    const seqArrivals = [];
+    for (const c of healthy) {
+      const ts = c.arrivalsBySeq.get(seq);
+      if (ts !== undefined) seqArrivals.push(ts);
+    }
+    if (seqArrivals.length >= 2) {
+      seqArrivals.sort((a, b) => a - b);
+      fanoutSpreads.push(seqArrivals[seqArrivals.length - 1] - seqArrivals[0]);
+    }
+  }
 
   for (const c of healthy) {
     const gotSet = new Set(c.liveSeqs);
@@ -181,13 +263,8 @@ async function runSteadyLoadTest() {
     duplicateCount += c.duplicates;
     outOfOrderCount += c.outOfOrder;
     allLatencies.push(...c.latencies);
+    allBroadcastLatencies.push(...c.broadcastLatencies);
   }
-
-  allLatencies.sort((a, b) => a - b);
-  const over1s = allLatencies.filter((ms) => ms > 1000).length;
-  const avg = allLatencies.length
-    ? Math.round((allLatencies.reduce((a, b) => a + b, 0) / allLatencies.length) * 100) / 100
-    : 0;
 
   // Compute simulator inter-delivery intervals from REST replay over the same window
   const replay = await (
@@ -202,6 +279,10 @@ async function runSteadyLoadTest() {
     );
   }
 
+  const endToEndSummary = summarize(allLatencies);
+  const broadcastSummary = summarize(allBroadcastLatencies);
+  const spreadSummary = summarize(fanoutSpreads);
+
   const report = {
     connected: healthy.length,
     failed: failedCount,
@@ -213,13 +294,17 @@ async function runSteadyLoadTest() {
     missing: missingCount,
     duplicates: duplicateCount,
     outOfOrder: outOfOrderCount,
-    latencyMs: {
-      avg,
-      p50: percentile(allLatencies, 50),
-      p95: percentile(allLatencies, 95),
-      p99: percentile(allLatencies, 99),
-      max: allLatencies.length ? Math.round(allLatencies[allLatencies.length - 1] * 100) / 100 : 0,
-      over1000ms: over1s,
+    clockSync,
+    endToEndLatencyMs: endToEndSummary,
+    postCommitBroadcastLatencyMs: {
+      available: allBroadcastLatencies.length > 0,
+      ...broadcastSummary,
+    },
+    fanoutSpreadMs: {
+      avg: spreadSummary.avg,
+      p50: spreadSummary.p50,
+      p95: spreadSummary.p95,
+      max: spreadSummary.max,
     },
     simulatorIntervalsMs: {
       avg: simIntervals.length
@@ -227,6 +312,7 @@ async function runSteadyLoadTest() {
         : 0,
       min: simIntervals.length ? Math.min(...simIntervals) : 0,
       max: simIntervals.length ? Math.max(...simIntervals) : 0,
+      over3000ms: simIntervals.filter((ms) => ms > 3000).length,
     },
     loadScriptMemoryMB: Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10,
   };

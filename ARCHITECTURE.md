@@ -340,3 +340,19 @@ GET /api/matches/demo/leaderboard?scope=all&limit=50
 - Continuous 24/7 per-ball commentary at `2.5s` cadence produces `34,560 balls/day` (~`1.38M` over 40 days).
 - Even batched at `5` (`6,912 req/day`, `4.57M tokens/day`) or `20` (`1,728 req/day`, `4.43M tokens/day`), indefinite 24/7 free-tier sustainability is **not guaranteed** without verifying the account's exact Google AI Studio quota dashboard (exact RPM/RPD/TPM limits are not exposed by the `models` REST API).
 - Transient `503` capacity spikes occur under burst traffic; the worker backs off cleanly while immediate deterministic factual commentary keeps the live feed seamless.
+
+## 14. Delivery Pipeline Performance & Regional Latency (M7.6.2)
+
+### Round-Trip Optimization & Atomic Bulk Settlement
+- **Removed redundant pre-transaction `Match.exists({ matchId })`** in [`server/src/services/simulator.service.js`](file:///c:/Users/pkous/OneDrive/Desktop/Krikbuzz/server/src/services/simulator.service.js): `Match.findOne({ matchId }).session(session)` already validates existence and throws `404 MATCH_NOT_FOUND` on both replica-set transactions and standalone development paths, saving **1 full DB round trip on every delivery** (`4 → 3` ops inside/before commit on normal deliveries).
+- **Atomic `Prediction.bulkWrite()` in `settleCompletedOver()`** ([`server/src/services/prediction.service.js`](file:///c:/Users/pkous/OneDrive/Desktop/Krikbuzz/server/src/services/prediction.service.js)): replaced sequential per-prediction `findOneAndUpdate` calls with a single ordered `bulkWrite()` carrying the active transaction `session` and `{ _id, status: 'pending' }` conditional filter — collapsing over-completion settlement from **`1 + N` round trips to `2`** (`find` + `bulkWrite`) while preserving full idempotency and rollback atomicity.
+
+### Honest Performance Instrumentation (`server/src/services/perfMetrics.js`)
+- Uses monotonic `node:perf_hooks` timers (`performance.now()`, `monitorEventLoopDelay({ resolution: 20 })`) with bounded 200-sample rolling windows for `lockWaitMs`, `scoringMs`, `txDurationMs`, `txRetries`, `settlementMs`, `publishMs`, `fanoutMs`, and `endToEndMs`. Zero DB writes; logs compact JSON only every 25th delivery or when `endToEndMs > 1,000 ms`.
+- **`ball.timestamp` remains untouched.** An honest post-commit `broadcastAt` ISO timestamp is attached **only** to the live WebSocket frame immediately prior to `matchEventBus.publishBall()` (not persisted to MongoDB, zero BSON bloat, fully backward compatible).
+- `server/scripts/loadTest.js` reports end-to-end latency, post-commit broadcast latency, per-`seq` fan-out spread, HTTP `Date` clock offset + uncertainty, `over1000ms`, and simulator `over3000ms` separately.
+
+### Confirmed Regional Bottleneck & Planned Singapore Migration
+- **Current production topology:** Render Free **Oregon (US West)** ↔ MongoDB Atlas **AWS Mumbai (`ap-south-1`)**.
+- **Measured 50-client evidence:** WebSocket fan-out spread was only **`2–32 ms`** in steady state, proving `ws` broadcasting is not the bottleneck. The `1,322 ms` single-ball floor (`2,409.86 ms` avg / `4,644 ms` p95 / `7,108 ms` max across 50 clients) stems from ~5 sequential cross-region round trips (`~220 ms` each) plus Render Free `0.1 CPU` tail spikes.
+- **Planned zero-cost fix:** Move the Render Free Web Service to **Singapore** (closest Render region to AWS Mumbai, without migrating the Atlas database) and re-run `npm run test:load` against the live WSS endpoint.

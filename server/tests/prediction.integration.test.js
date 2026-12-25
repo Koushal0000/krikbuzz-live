@@ -441,4 +441,81 @@ describe('Transactional settlement (with extras), idempotency, recovery, cycles 
     expect(emptyLb.body.totalParticipants).toBe(0);
     expect(emptyLb.body.leaderboard).toEqual([]);
   });
+
+  it('bulk-settles 15 predictions atomically across exact/adjacent/miss buckets, rolls back cleanly, and stays idempotent', async () => {
+    const users = await User.insertMany(
+      Array.from({ length: 15 }, (_, i) => ({
+        name: `Bulk Fan ${i + 1}`,
+        email: `bulk${i + 1}@example.com`,
+        passwordHash: '$2b$04$abcdefghijklmnopqrstuv123456789012345678901234567890',
+        role: 'fan',
+      }))
+    );
+
+    // 5 exact ("6-10" -> 10 pts), 5 adjacent ("0-5" -> 3 pts), 5 adjacent ("11+" -> 3 pts)
+    // Actual over total will be 8 runs ("6-10") -> 5*10 + 5*3 + 5*3 = 80 total points
+    const buckets = ['6-10', '0-5', '11+'];
+    await Prediction.insertMany(
+      users.map((u, idx) => ({
+        userId: u._id,
+        matchId: 'demo',
+        cycleId: 'demo-c1',
+        innings: 1,
+        over: 1,
+        bucket: buckets[idx % 3],
+        status: 'pending',
+        pointsAwarded: 0,
+      }))
+    );
+
+    // Play 5 legal balls totaling 8 runs (4 + 4 + 0 + 0 + 0)
+    await simulateOneDelivery({ matchId: 'demo', forcedOutcome: buildOutcome('four') });
+    await simulateOneDelivery({ matchId: 'demo', forcedOutcome: buildOutcome('four') });
+    for (let i = 0; i < 3; i++) {
+      await simulateOneDelivery({ matchId: 'demo', forcedOutcome: buildOutcome('dot') });
+    }
+
+    // 1. Force abort on final ball of over -> ZERO partial settlements!
+    await expect(
+      simulateOneDelivery({
+        matchId: 'demo',
+        forcedOutcome: buildOutcome('dot'),
+        beforeCommitHook: async () => {
+          throw new Error('Forced bulk settlement rollback');
+        },
+      })
+    ).rejects.toThrow('Forced bulk settlement rollback');
+    expect(await Prediction.countDocuments({ status: 'pending' })).toBe(15);
+    expect(await Prediction.countDocuments({ status: 'settled' })).toBe(0);
+
+    // 2. Retry final ball cleanly -> all 15 settled in a single bulkWrite!
+    const done = await simulateOneDelivery({
+      matchId: 'demo',
+      forcedOutcome: buildOutcome('dot'),
+    });
+    expect(await Prediction.countDocuments({ status: 'settled' })).toBe(15);
+    expect(await Prediction.countDocuments({ status: 'pending' })).toBe(0);
+
+    const allSettled = await Prediction.find({ matchId: 'demo', over: 1 }).lean();
+    const sumPoints = allSettled.reduce((sum, p) => sum + p.pointsAwarded, 0);
+    expect(sumPoints).toBe(80);
+    expect(allSettled.every((p) => p.actualRuns === 8 && p.actualBucket === '6-10')).toBe(true);
+
+    // 3. Duplicate settlement call settles 0 additional records (strict idempotency)
+    const repeat = await settleCompletedOver({
+      matchId: 'demo',
+      cycleId: 'demo-c1',
+      innings: 1,
+      over: 1,
+      actualRuns: 8,
+      settlementSeq: done.ball.seq,
+    });
+    expect(repeat.settledCount).toBe(0);
+
+    // 4. Leaderboard totals match exactly
+    const lbRes = await request(app).get('/api/matches/demo/leaderboard?limit=20');
+    expect(lbRes.status).toBe(200);
+    expect(lbRes.body.totalParticipants).toBe(15);
+    expect(lbRes.body.leaderboard.reduce((sum, r) => sum + r.totalPoints, 0)).toBe(80);
+  });
 });

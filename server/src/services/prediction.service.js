@@ -171,35 +171,38 @@ export async function settleCompletedOver({
   }
 
   const now = new Date();
-  let settledCount = 0;
   let actualBucket = null;
+  const ops = [];
 
   for (const doc of pendingDocs) {
     const scored = scorePrediction(doc.bucket, actualRuns);
     actualBucket = scored.actualBucket;
-
-    const updated = await Prediction.findOneAndUpdate(
-      { _id: doc._id, status: 'pending' },
-      {
-        $set: {
-          status: 'settled',
-          actualRuns: scored.actualRuns,
-          actualBucket: scored.actualBucket,
-          pointsAwarded: scored.pointsAwarded,
-          settlementSeq,
-          settledAt: now,
+    ops.push({
+      updateOne: {
+        filter: { _id: doc._id, status: 'pending' },
+        update: {
+          $set: {
+            status: 'settled',
+            actualRuns: scored.actualRuns,
+            actualBucket: scored.actualBucket,
+            pointsAwarded: scored.pointsAwarded,
+            settlementSeq,
+            settledAt: now,
+          },
         },
       },
-      { new: true, ...(session ? { session } : {}) }
-    );
-
-    if (updated) {
-      settledCount += 1;
-    }
+    });
   }
 
+  // Single atomic bulkWrite preserves exact conditional idempotency (`status: 'pending'`)
+  // and transaction session propagation while collapsing N sequential round trips to 1.
+  const bulkResult = await Prediction.bulkWrite(ops, {
+    ordered: true,
+    ...(session ? { session } : {}),
+  });
+
   return {
-    settledCount,
+    settledCount: bulkResult?.modifiedCount || 0,
     actualRuns: Math.floor(actualRuns),
     actualBucket,
   };
