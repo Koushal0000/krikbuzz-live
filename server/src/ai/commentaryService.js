@@ -240,16 +240,42 @@ export function validateCommentaryBatch(rawText, expectedFacts) {
   return { accepted, rejectedSeqs, missingSeqs, dupes, unknown, errorCode: null };
 }
 
+const MAX_BACKOFF_MS = 5 * 60 * 1000;
+const MAX_PROVIDER_RETRY_AFTER_MS = 60 * 60 * 1000;
+
 /**
- * Computes exponential backoff with +/- 20% jitter (capped at 5 minutes).
+ * Computes capped exponential backoff with +/- 20% jitter.
+ * - Without a provider hint: caps at 5 minutes (`MAX_BACKOFF_MS`).
+ * - With a provider-specified `retryAfterSeconds`: honors longer delays up to
+ *   1 hour (`MAX_PROVIDER_RETRY_AFTER_MS`) so quota windows are respected without
+ *   allowing unbounded lockouts.
  */
 function getRetryDelayMs(attempts, retryAfterSeconds = null) {
-  if (retryAfterSeconds && retryAfterSeconds > 0) {
-    return Math.min(300000, retryAfterSeconds * 1000);
-  }
-  const base = Math.min(300000, 4000 * 2 ** Math.min(attempts, 6));
+  const safeAttempts = Math.max(0, Math.min(attempts, 6));
+  const base = Math.min(MAX_BACKOFF_MS, 4000 * 2 ** safeAttempts);
   const jitter = base * 0.2 * (Math.random() * 2 - 1);
-  return Math.max(2000, Math.round(base + jitter));
+  const expMs = Math.max(2000, Math.round(base + jitter));
+
+  if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+    const providerMs = Math.min(MAX_PROVIDER_RETRY_AFTER_MS, Math.round(retryAfterSeconds * 1000));
+    return Math.max(providerMs, expMs);
+  }
+  return expMs;
+}
+
+/**
+ * Computes rate-limit cooldown for background commentary worker.
+ * Scales exponentially on consecutive 429s (15s -> 30s -> 60s -> 120s -> 240s -> 300s)
+ * and honors longer provider-specified `retryAfterSeconds` up to 1 hour.
+ */
+function getRateLimitCooldownMs(consecutiveRateLimits, retryAfterSeconds = null) {
+  const step = Math.max(0, Math.min((consecutiveRateLimits || 1) - 1, 5));
+  const expCooldownMs = Math.min(MAX_BACKOFF_MS, 15000 * 2 ** step);
+  if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+    const providerMs = Math.min(MAX_PROVIDER_RETRY_AFTER_MS, Math.round(retryAfterSeconds * 1000));
+    return Math.max(providerMs, expCooldownMs);
+  }
+  return expCooldownMs;
 }
 
 /**
@@ -287,6 +313,7 @@ export class CommentaryWorker {
     this.timerId = null;
     this.activeBatches = new Set();
     this.cooldownUntil = 0;
+    this.consecutiveRateLimits = 0;
     this.requestTimestamps = [];
 
     // Observable runtime telemetry
@@ -501,14 +528,24 @@ export class CommentaryWorker {
       const code = err?.code || `PROVIDER_${err?.providerStatus || 'ERROR'}`;
       this.metrics.lastErrorCode = code;
 
+      let rateLimitWaitMs = null;
       if (isRateLimit) {
-        const waitMs = getRetryDelayMs(2, err.retryAfterSeconds ?? 30);
-        this.cooldownUntil = Date.now() + waitMs;
+        this.consecutiveRateLimits += 1;
+        rateLimitWaitMs = getRateLimitCooldownMs(
+          this.consecutiveRateLimits,
+          err.retryAfterSeconds
+        );
+        this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + rateLimitWaitMs);
       }
 
       for (const ball of claimed) {
         const nextAttempts = ball.commentaryAttempts || 1;
-        const exhausted = isAuthError || nextAttempts >= this.maxRetries;
+        // Quota/rate-limit (429) responses are transient and MUST remain
+        // retryable instead of silently abandoning eligible commentary.
+        const exhausted = isAuthError || (!isRateLimit && nextAttempts >= this.maxRetries);
+        const retryWaitMs = isRateLimit
+          ? rateLimitWaitMs
+          : getRetryDelayMs(nextAttempts, err.retryAfterSeconds);
         // Fence strictly by `claimToken` so outdated worker never overwrites a newer claim!
         const r = await Ball.updateOne(
           {
@@ -523,7 +560,7 @@ export class CommentaryWorker {
               commentaryErrorCode: code,
               commentaryNextAttemptAt: exhausted
                 ? null
-                : new Date(Date.now() + getRetryDelayMs(nextAttempts, err.retryAfterSeconds)),
+                : new Date(Date.now() + retryWaitMs),
               commentaryClaimedAt: null,
               commentaryClaimToken: null,
             },
@@ -536,8 +573,15 @@ export class CommentaryWorker {
         }
       }
 
-      return { processed: 0, errorCode: code, failedCount: claimed.length };
+      return {
+        processed: 0,
+        errorCode: code,
+        failedCount: claimed.length,
+        retryAfterMs: rateLimitWaitMs,
+      };
     }
+
+    this.consecutiveRateLimits = 0;
 
     const callLatencyMs = Date.now() - callStart;
     this.metrics.promptTokens += result.usage?.promptTokens || 0;

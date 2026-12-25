@@ -470,6 +470,78 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
       resetAIPriorityStateForTests();
     }
   });
+
+  it('keeps sustained HTTP 429 commentary balls retryable (never permanently failed), scales cooldown, and honors longer retry-after delays', async () => {
+    await simulateOneDelivery({ matchId: 'demo', forcedOutcome: buildOutcome('four') });
+
+    const worker = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRetries: 2 });
+
+    // 1. Consecutive 429s past maxRetries=2 MUST remain retryable_failed with escalating cooldown
+    setAIProviderOverride(async () => {
+      const err = new AppError('Quota exceeded', 503, 'AI_RATE_LIMITED');
+      err.providerStatus = 429;
+      throw err;
+    });
+
+    const first = await worker.processOneBatch({ forceFlush: true });
+    expect(first.errorCode).toBe('AI_RATE_LIMITED');
+    expect(first.retryAfterMs).toBe(15000);
+
+    // Force cooldown/nextAttempt clear to simulate repeated 429s over time
+    resetAIPriorityStateForTests();
+    worker.cooldownUntil = 0;
+    await Ball.updateOne({ matchId: 'demo', seq: 1 }, { $set: { commentaryNextAttemptAt: new Date(0) } });
+
+    const second = await worker.processOneBatch({ forceFlush: true });
+    expect(second.retryAfterMs).toBe(30000);
+
+    // Even at attempts >= maxRetries (2), ball MUST stay retryable_failed (NOT permanently_failed!)
+    let ball = await Ball.findOne({ matchId: 'demo', seq: 1 }).lean();
+    expect(ball.commentaryStatus).toBe('retryable_failed');
+    expect(ball.commentaryAttempts).toBe(2);
+    expect(worker.metrics.failedBalls).toBe(0);
+
+    // 2. Longer provider-specified retryAfterSeconds=600 (10m) MUST be honored (not clipped to 5m)
+    resetAIPriorityStateForTests();
+    worker.cooldownUntil = 0;
+    await Ball.updateOne({ matchId: 'demo', seq: 1 }, { $set: { commentaryNextAttemptAt: new Date(0) } });
+
+    setAIProviderOverride(async () => {
+      const err = new AppError('Quota exceeded', 503, 'AI_RATE_LIMITED');
+      err.providerStatus = 429;
+      err.retryAfterSeconds = 600;
+      throw err;
+    });
+    const third = await worker.processOneBatch({ forceFlush: true });
+    expect(third.retryAfterMs).toBe(600000);
+    ball = await Ball.findOne({ matchId: 'demo', seq: 1 }).lean();
+    expect(ball.commentaryStatus).toBe('retryable_failed');
+    expect(ball.commentaryAttempts).toBe(3);
+
+    // 3. Once quota recovers, the ball completes cleanly and consecutiveRateLimits resets
+    resetAIPriorityStateForTests();
+    worker.cooldownUntil = 0;
+    await Ball.updateOne({ matchId: 'demo', seq: 1 }, { $set: { commentaryNextAttemptAt: new Date(0) } });
+    setAIProviderOverride(async () => ({
+      commentaries: [{ seq: 1, commentary: 'FOUR! Cleanly struck for four runs.' }],
+    }));
+    const ok = await worker.processOneBatch({ forceFlush: true });
+    expect(ok.processed).toBe(1);
+    expect(worker.consecutiveRateLimits).toBe(0);
+    ball = await Ball.findOne({ matchId: 'demo', seq: 1 }).lean();
+    expect(ball.commentaryStatus).toBe('completed');
+
+    // 4. Non-429 auth failure (401) STILL fails permanently immediately
+    await simulateOneDelivery({ matchId: 'demo', forcedOutcome: buildOutcome('dot') });
+    setAIProviderOverride(async () => {
+      const err = new AppError('Unauthorized', 503, 'AI_UNAVAILABLE');
+      err.providerStatus = 401;
+      throw err;
+    });
+    await worker.processOneBatch({ forceFlush: true });
+    const ball2 = await Ball.findOne({ matchId: 'demo', seq: 2 }).lean();
+    expect(ball2.commentaryStatus).toBe('permanently_failed');
+  });
 });
 
 describe('POST /api/matches/:id/ask — grounded Q&A & safety (mocked LLM)', () => {
