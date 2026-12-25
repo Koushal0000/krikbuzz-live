@@ -137,6 +137,9 @@ const matchSchema = new mongoose.Schema(
     // Pre-M6 historical balls below this seq are deliberately excluded, while
     // every eligible post-activation ball survives server restarts without abandonment.
     commentaryActivationSeq: { type: Number, default: null, min: 1 },
+    // Persisted provider rate-limit cooldown so restarts/sleep cycles honor
+    // long provider Retry-After windows (e.g., Gemini daily quota reset).
+    commentaryCooldownUntil: { type: Date, default: null },
 
     innings: { type: Number, enum: [1, 2], required: true },
     battingTeamId: { type: String, required: true },

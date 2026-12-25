@@ -14,7 +14,7 @@ import { AppError } from '../utils/errors.js';
 
 const DEFAULT_MODELS = Object.freeze({
   gemini: 'gemini-3.5-flash-lite',
-  groq: 'llama-3.1-8b-instant',
+  groq: 'openai/gpt-oss-20b',
   openrouter: 'google/gemini-2.5-flash-lite',
 });
 
@@ -27,46 +27,105 @@ const pools = {
   commentary: { active: 0, queue: [] },
 };
 
-// Shared cross-channel priority & quota protection state.
-// Both channels share the same Gemini API key/project RPM quota, so background
-// commentary yields whenever interactive user traffic is active, cooling down
-// briefly afterward, or after any channel hits HTTP 429.
+// Per-provider priority & quota protection state.
+// - When both channels share the same provider (e.g. both Gemini), background
+//   commentary yields whenever interactive traffic is active, inside a short
+//   quiet window afterward, or after HTTP 429.
+// - When channels use distinct providers (e.g. Groq interactive + Gemini
+//   commentary), a Gemini daily quota cooldown (e.g. 69148s) NEVER blocks Groq,
+//   and Groq interactive calls NEVER pause Gemini.
 const INTERACTIVE_QUIET_WINDOW_MS = 4000;
 const INTERACTIVE_RETRY_DELAYS_MS = Object.freeze([450, 1000]);
 const MAX_INTERACTIVE_RETRY_AFTER_SECONDS = 2;
 const MAX_INTERACTIVE_RETRY_ELAPSED_MS = 10000;
 const SHARED_RATE_LIMIT_MIN_COOLDOWN_MS = 5000;
 const SHARED_RATE_LIMIT_DEFAULT_COOLDOWN_MS = 15000;
-const SHARED_RATE_LIMIT_MAX_COOLDOWN_MS = 60 * 60 * 1000;
+const SHARED_RATE_LIMIT_MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const REASONING_MIN_COMPLETION_TOKENS = 768;
 
-let activeInteractiveCount = 0;
-let lastInteractiveFinishedAt = 0;
-let sharedRateLimitUntil = 0;
+const providerStates = new Map();
+
+function getProviderState(provider) {
+  const key = String(provider || 'gemini');
+  let st = providerStates.get(key);
+  if (!st) {
+    st = { activeInteractiveCount: 0, lastInteractiveFinishedAt: 0, rateLimitUntil: 0 };
+    providerStates.set(key, st);
+  }
+  return st;
+}
 
 function resetPriorityState() {
-  activeInteractiveCount = 0;
-  lastInteractiveFinishedAt = 0;
-  sharedRateLimitUntil = 0;
+  providerStates.clear();
+}
+
+/**
+ * Converts our Gemini-style uppercase response schema (`OBJECT`/`STRING`/etc.)
+ * into standard strict JSON Schema accepted by Groq/OpenAI-compatible APIs.
+ */
+export function toStandardJsonSchema(schema) {
+  if (!schema || typeof schema !== 'object') return null;
+  const rawType = typeof schema.type === 'string' ? schema.type.toLowerCase() : 'object';
+  const out = { type: rawType };
+
+  if (Array.isArray(schema.enum)) {
+    out.enum = schema.enum;
+  }
+  if (rawType === 'object' && schema.properties && typeof schema.properties === 'object') {
+    out.properties = {};
+    for (const [k, v] of Object.entries(schema.properties)) {
+      out.properties[k] = toStandardJsonSchema(v);
+    }
+    if (Array.isArray(schema.required)) {
+      out.required = schema.required;
+    }
+    out.additionalProperties = false;
+  }
+  if (rawType === 'array' && schema.items) {
+    out.items = toStandardJsonSchema(schema.items);
+  }
+  return out;
 }
 
 /**
  * Returns the reason background commentary should yield right now, or `null`
- * if the shared provider quota is clear for a background batch.
+ * if the commentary provider's quota is clear for a background batch.
  */
-export function getCommentaryYieldReason(now = Date.now()) {
-  if (activeInteractiveCount > 0) return 'interactive_active';
-  if (now < sharedRateLimitUntil) return 'shared_rate_limit_cooldown';
-  if (lastInteractiveFinishedAt > 0 && now - lastInteractiveFinishedAt < INTERACTIVE_QUIET_WINDOW_MS) {
+export function getCommentaryYieldReason(now = Date.now(), commentaryProvider = null) {
+  const provider = commentaryProvider || getActiveAIConfig('commentary').provider;
+  const st = getProviderState(provider);
+  if (st.activeInteractiveCount > 0) return 'interactive_active';
+  if (now < st.rateLimitUntil) return 'shared_rate_limit_cooldown';
+  if (
+    st.lastInteractiveFinishedAt > 0 &&
+    now - st.lastInteractiveFinishedAt < INTERACTIVE_QUIET_WINDOW_MS
+  ) {
     return 'interactive_quiet_window';
   }
   return null;
 }
 
-export function shouldYieldCommentary(now = Date.now()) {
-  return getCommentaryYieldReason(now) !== null;
+export function shouldYieldCommentary(now = Date.now(), commentaryProvider = null) {
+  return getCommentaryYieldReason(now, commentaryProvider) !== null;
 }
 
-function noteRateLimit(retryAfterSeconds = null) {
+export function syncProviderRateLimitUntil(provider, untilMs) {
+  if (!Number.isFinite(untilMs) || untilMs <= Date.now()) return;
+  const st = getProviderState(provider);
+  st.rateLimitUntil = Math.max(st.rateLimitUntil, untilMs);
+}
+
+export function clearProviderRateLimit(provider) {
+  const st = getProviderState(provider);
+  st.rateLimitUntil = 0;
+}
+
+export function isProviderCoolingDown(provider, now = Date.now()) {
+  return now < getProviderState(provider).rateLimitUntil;
+}
+
+function noteRateLimit(provider, retryAfterSeconds = null) {
+  const st = getProviderState(provider);
   const rawMs =
     Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
       ? retryAfterSeconds * 1000
@@ -75,7 +134,7 @@ function noteRateLimit(retryAfterSeconds = null) {
     SHARED_RATE_LIMIT_MIN_COOLDOWN_MS,
     Math.min(SHARED_RATE_LIMIT_MAX_COOLDOWN_MS, Math.round(rawMs))
   );
-  sharedRateLimitUntil = Math.max(sharedRateLimitUntil, Date.now() + boundedMs);
+  st.rateLimitUntil = Math.max(st.rateLimitUntil, Date.now() + boundedMs);
 }
 
 /**
@@ -107,6 +166,7 @@ function scrubSecretText(raw, apiKey) {
     text = text.split(apiKey).join('[REDACTED]');
   }
   text = text
+    .replace(/gsk_[A-Za-z0-9._-]+/g, '[REDACTED]')
     .replace(/AQ\.[A-Za-z0-9._-]+/g, '[REDACTED]')
     .replace(/AIza[A-Za-z0-9_-]{16,}/g, '[REDACTED]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
@@ -222,14 +282,28 @@ async function withConcurrencySlot(channel, maxConcurrency, fn) {
   }
 }
 
-export function getActiveAIConfig() {
+export function getActiveAIConfig(channel = 'interactive') {
   const env = getEnv();
-  const provider = env.AI_PROVIDER || 'gemini';
-  const model = env.AI_MODEL?.trim() || DEFAULT_MODELS[provider] || DEFAULT_MODELS.gemini;
+  const baseProvider = env.AI_PROVIDER || 'gemini';
+  const baseModel = env.AI_MODEL?.trim() || DEFAULT_MODELS[baseProvider] || DEFAULT_MODELS.gemini;
+  const baseKey = env.AI_API_KEY?.trim() || '';
+
+  const isCommentary = channel === 'commentary';
+  const overrideProvider = isCommentary ? env.AI_COMMENTARY_PROVIDER : env.AI_INTERACTIVE_PROVIDER;
+  const overrideKey = (isCommentary ? env.AI_COMMENTARY_API_KEY : env.AI_INTERACTIVE_API_KEY)?.trim() || '';
+  const overrideModel = (isCommentary ? env.AI_COMMENTARY_MODEL : env.AI_INTERACTIVE_MODEL)?.trim() || '';
+
+  const provider = overrideProvider || baseProvider;
+  // Never fall back to a base provider's API key when the channel switches to a different provider
+  const apiKey = overrideKey || (provider === baseProvider ? baseKey : '');
+  const model =
+    overrideModel ||
+    (provider === baseProvider ? baseModel : DEFAULT_MODELS[provider] || DEFAULT_MODELS.gemini);
+
   return {
     provider,
     model,
-    apiKey: env.AI_API_KEY?.trim() || '',
+    apiKey,
     timeoutMs: env.AI_TIMEOUT_MS || 8000,
     maxConcurrency: env.AI_MAX_CONCURRENCY || 10,
     commentaryMaxConcurrency: env.AI_COMMENTARY_CONCURRENCY || 1,
@@ -346,11 +420,46 @@ async function callOpenAICompatible({
   model,
   systemPrompt,
   userPrompt,
+  responseSchema = null,
   timeoutMs,
   temperature = 0,
   maxOutputTokens = 200,
   extraHeaders = {},
 }) {
+  const isGroqReasoning = provider === 'groq' && /^openai\/gpt-oss-/i.test(model);
+  const stdSchema = provider === 'groq' ? toStandardJsonSchema(responseSchema) : null;
+  const responseFormat = stdSchema
+    ? {
+        type: 'json_schema',
+        json_schema: {
+          name: 'krikbuzz_structured_response',
+          strict: true,
+          schema: stdSchema,
+        },
+      }
+    : { type: 'json_object' };
+
+  const requestBody = {
+    model,
+    temperature,
+    response_format: responseFormat,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+  };
+
+  if (isGroqReasoning) {
+    // Reasoning models count internal thinking tokens against max_completion_tokens;
+    // low effort keeps moderation/Q&A fast and prevents empty truncated content.
+    requestBody.reasoning_effort = 'low';
+    requestBody.max_completion_tokens = Math.max(maxOutputTokens, REASONING_MIN_COMPLETION_TOKENS);
+  } else if (provider === 'groq') {
+    requestBody.max_completion_tokens = maxOutputTokens;
+  } else {
+    requestBody.max_tokens = maxOutputTokens;
+  }
+
   const res = await fetchWithTimeout(
     url,
     {
@@ -360,16 +469,7 @@ async function callOpenAICompatible({
         Authorization: `Bearer ${apiKey}`,
         ...extraHeaders,
       },
-      body: JSON.stringify({
-        model,
-        temperature,
-        max_tokens: maxOutputTokens,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
+      body: JSON.stringify(requestBody),
     },
     timeoutMs
   );
@@ -419,11 +519,12 @@ export async function generateStructuredJSON({
   timeoutMs = null,
   retryDelaysMs = INTERACTIVE_RETRY_DELAYS_MS,
 }) {
-  const config = getActiveAIConfig();
+  const config = getActiveAIConfig(channel);
   const effectiveTimeoutMs = timeoutMs ?? config.timeoutMs;
   const limit =
     channel === 'commentary' ? config.commentaryMaxConcurrency : config.maxConcurrency;
   const isInteractive = channel !== 'commentary';
+  const providerState = getProviderState(config.provider);
 
   const executeWithRetries = async (invokeOnce, startedAt) => {
     const maxRetries = isInteractive ? retryDelaysMs.length : 0;
@@ -432,7 +533,7 @@ export async function generateStructuredJSON({
         return await invokeOnce();
       } catch (err) {
         if (err?.providerStatus === 429 || err?.code === 'AI_RATE_LIMITED') {
-          noteRateLimit(err?.retryAfterSeconds);
+          noteRateLimit(config.provider, err?.retryAfterSeconds);
         }
         const elapsedMs = Date.now() - startedAt;
         if (
@@ -455,7 +556,7 @@ export async function generateStructuredJSON({
 
   if (testProviderOverride) {
     return withConcurrencySlot(channel, limit, async () => {
-      if (isInteractive) activeInteractiveCount += 1;
+      if (isInteractive) providerState.activeInteractiveCount += 1;
       const startedAt = Date.now();
       try {
         const raw = await executeWithRetries(
@@ -480,16 +581,21 @@ export async function generateStructuredJSON({
         };
       } finally {
         if (isInteractive) {
-          activeInteractiveCount = Math.max(0, activeInteractiveCount - 1);
-          lastInteractiveFinishedAt = Date.now();
+          providerState.activeInteractiveCount = Math.max(
+            0,
+            providerState.activeInteractiveCount - 1
+          );
+          providerState.lastInteractiveFinishedAt = Date.now();
         }
       }
     });
   }
 
   if (!config.apiKey) {
+    const keyVar =
+      channel === 'commentary' ? 'AI_COMMENTARY_API_KEY / AI_API_KEY' : 'AI_INTERACTIVE_API_KEY / AI_API_KEY';
     throw new AppError(
-      'AI service is not configured on this server. Set AI_API_KEY in server/.env.',
+      `AI service is not configured for ${config.provider}. Set ${keyVar} in server/.env.`,
       503,
       'MODERATION_NOT_CONFIGURED'
     );
@@ -519,6 +625,7 @@ export async function generateStructuredJSON({
           model: config.model,
           systemPrompt,
           userPrompt,
+          responseSchema,
           timeoutMs: effectiveTimeoutMs,
           temperature,
           maxOutputTokens,
@@ -533,6 +640,7 @@ export async function generateStructuredJSON({
           model: config.model,
           systemPrompt,
           userPrompt,
+          responseSchema,
           timeoutMs: effectiveTimeoutMs,
           temperature,
           maxOutputTokens,
@@ -549,7 +657,7 @@ export async function generateStructuredJSON({
       );
     };
 
-    if (isInteractive) activeInteractiveCount += 1;
+    if (isInteractive) providerState.activeInteractiveCount += 1;
     const startedAt = Date.now();
     try {
       const result = await executeWithRetries(invokeOnce, startedAt);
@@ -561,8 +669,11 @@ export async function generateStructuredJSON({
       };
     } finally {
       if (isInteractive) {
-        activeInteractiveCount = Math.max(0, activeInteractiveCount - 1);
-        lastInteractiveFinishedAt = Date.now();
+        providerState.activeInteractiveCount = Math.max(
+          0,
+          providerState.activeInteractiveCount - 1
+        );
+        providerState.lastInteractiveFinishedAt = Date.now();
       }
     }
   });

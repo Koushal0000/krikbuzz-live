@@ -5,7 +5,13 @@ import { formatOvers, getLeadingWicketTaker, getTopScorer } from '../cricket/sta
 import { InningsSummary } from '../models/InningsSummary.js';
 import { Match } from '../models/Match.js';
 import { matchEventBus } from '../services/matchEventBus.js';
-import { generateStructuredJSON } from './aiProvider.js';
+import {
+  clearProviderRateLimit,
+  generateStructuredJSON,
+  getActiveAIConfig,
+  isProviderCoolingDown,
+  syncProviderRateLimitUntil,
+} from './aiProvider.js';
 
 const summarySchema = z
   .object({
@@ -44,11 +50,26 @@ export async function generateInningsSummary({
     return { summary: existing, created: false };
   }
 
+  const commentaryProvider = getActiveAIConfig('commentary').provider;
+  if (isProviderCoolingDown(commentaryProvider)) {
+    return { summary: null, created: false, skippedReason: 'provider_cooldown' };
+  }
+
+  let matchDoc = null;
   let source = summaryData;
   if (!source) {
-    const matchDoc = await Match.findOne({ matchId }).lean();
+    matchDoc = await Match.findOne({ matchId }).lean();
     if (matchDoc?.firstInningsSummary && matchDoc.cycleId === cycleId && innings === 1) {
       source = matchDoc.firstInningsSummary;
+    }
+  } else {
+    matchDoc = await Match.findOne({ matchId }).select('commentaryCooldownUntil').lean();
+  }
+  if (matchDoc?.commentaryCooldownUntil) {
+    const cooldownMs = new Date(matchDoc.commentaryCooldownUntil).getTime();
+    if (Number.isFinite(cooldownMs) && cooldownMs > Date.now()) {
+      syncProviderRateLimitUntil(commentaryProvider, cooldownMs);
+      return { summary: null, created: false, skippedReason: 'provider_cooldown' };
     }
   }
   if (!source) {
@@ -74,15 +95,35 @@ export async function generateInningsSummary({
     highestOver: highestOver ? `Over ${highestOver.overNumber}: ${highestOver.runs} runs` : null,
   };
 
-  const result = await generateStructuredJSON({
-    channel: 'commentary',
-    systemPrompt: SUMMARY_SYSTEM_PROMPT,
-    userPrompt: JSON.stringify(facts),
-    responseSchema: GEMINI_SUMMARY_SCHEMA,
-    temperature: 0.2,
-    maxOutputTokens: 260,
-    timeoutMs: getEnv().AI_COMMENTARY_TIMEOUT_MS,
-  });
+  let result;
+  try {
+    result = await generateStructuredJSON({
+      channel: 'commentary',
+      systemPrompt: SUMMARY_SYSTEM_PROMPT,
+      userPrompt: JSON.stringify(facts),
+      responseSchema: GEMINI_SUMMARY_SCHEMA,
+      temperature: 0.2,
+      maxOutputTokens: 260,
+      timeoutMs: getEnv().AI_COMMENTARY_TIMEOUT_MS,
+    });
+  } catch (err) {
+    if (err?.providerStatus === 429 || err?.code === 'AI_RATE_LIMITED') {
+      const waitMs =
+        Number.isFinite(err?.retryAfterSeconds) && err.retryAfterSeconds > 0
+          ? Math.min(24 * 60 * 60 * 1000, Math.round(err.retryAfterSeconds * 1000))
+          : 60 * 1000;
+      const untilMs = Date.now() + waitMs;
+      syncProviderRateLimitUntil(commentaryProvider, untilMs);
+      await Match.updateOne(
+        { matchId },
+        { $set: { commentaryCooldownUntil: new Date(untilMs) } }
+      ).catch(() => {});
+      return { summary: null, created: false, skippedReason: 'provider_cooldown', errorCode: 'AI_RATE_LIMITED' };
+    }
+    throw err;
+  }
+
+  clearProviderRateLimit(commentaryProvider);
 
   const cleaned = String(result.rawText || '')
     .trim()

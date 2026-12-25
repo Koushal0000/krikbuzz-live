@@ -5,10 +5,12 @@ import WebSocket from 'ws';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   generateStructuredJSON,
+  getActiveAIConfig,
   getCommentaryYieldReason,
   resetAIPriorityStateForTests,
   resetAIProviderOverride,
   setAIProviderOverride,
+  toStandardJsonSchema,
 } from '../src/ai/aiProvider.js';
 import {
   HONEST_REFUSAL,
@@ -96,6 +98,12 @@ beforeAll(async () => {
   process.env.SIMULATOR_ENABLED = 'false';
   process.env.AI_PROVIDER = 'gemini';
   process.env.AI_MODEL = 'gemini-3.5-flash-lite';
+  delete process.env.AI_INTERACTIVE_PROVIDER;
+  delete process.env.AI_INTERACTIVE_API_KEY;
+  delete process.env.AI_INTERACTIVE_MODEL;
+  delete process.env.AI_COMMENTARY_PROVIDER;
+  delete process.env.AI_COMMENTARY_API_KEY;
+  delete process.env.AI_COMMENTARY_MODEL;
   resetEnvCache();
   resetTransactionSupportCache();
 
@@ -541,6 +549,160 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
     await worker.processOneBatch({ forceFlush: true });
     const ball2 = await Ball.findOne({ matchId: 'demo', seq: 2 }).lean();
     expect(ball2.commentaryStatus).toBe('permanently_failed');
+  });
+
+  it('routes interactive to Groq and commentary to Gemini with strict schema, reasoning_effort, per-provider isolation, and persisted 69148s cooldown', async () => {
+    const savedEnv = {
+      AI_PROVIDER: process.env.AI_PROVIDER,
+      AI_MODEL: process.env.AI_MODEL,
+      AI_API_KEY: process.env.AI_API_KEY,
+      AI_INTERACTIVE_PROVIDER: process.env.AI_INTERACTIVE_PROVIDER,
+      AI_INTERACTIVE_MODEL: process.env.AI_INTERACTIVE_MODEL,
+      AI_INTERACTIVE_API_KEY: process.env.AI_INTERACTIVE_API_KEY,
+    };
+
+    const fakeGeminiKey = 'AQ.FakeGeminiSecretKey123456';
+    const fakeGroqKey = 'gsk_FakeGroqSecretKey123456789';
+    process.env.AI_PROVIDER = 'gemini';
+    process.env.AI_MODEL = 'gemini-3.5-flash-lite';
+    process.env.AI_API_KEY = fakeGeminiKey;
+    process.env.AI_INTERACTIVE_PROVIDER = 'groq';
+    process.env.AI_INTERACTIVE_MODEL = 'openai/gpt-oss-20b';
+    delete process.env.AI_INTERACTIVE_API_KEY;
+    resetEnvCache();
+
+    try {
+      // Never leak Gemini key into Groq when Groq key is omitted
+      const noGroqKey = getActiveAIConfig('interactive');
+      expect(noGroqKey.provider).toBe('groq');
+      expect(noGroqKey.model).toBe('openai/gpt-oss-20b');
+      expect(noGroqKey.apiKey).toBe('');
+
+      const commCfg = getActiveAIConfig('commentary');
+      expect(commCfg.provider).toBe('gemini');
+      expect(commCfg.model).toBe('gemini-3.5-flash-lite');
+      expect(commCfg.apiKey).toBe(fakeGeminiKey);
+
+      // Standard JSON Schema conversion for Groq strict mode
+      const converted = toStandardJsonSchema({
+        type: 'OBJECT',
+        required: ['allowed', 'category'],
+        properties: {
+          allowed: { type: 'BOOLEAN' },
+          category: { type: 'STRING', enum: ['safe', 'harassment'] },
+        },
+      });
+      expect(converted).toEqual({
+        type: 'object',
+        required: ['allowed', 'category'],
+        additionalProperties: false,
+        properties: {
+          allowed: { type: 'boolean' },
+          category: { type: 'string', enum: ['safe', 'harassment'] },
+        },
+      });
+
+      // With Groq key set, verify Groq payload shape (`json_schema`, `reasoning_effort`, `max_completion_tokens`)
+      process.env.AI_INTERACTIVE_API_KEY = fakeGroqKey;
+      resetEnvCache();
+      resetAIProviderOverride();
+
+      const captured = [];
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (url, init) => {
+        captured.push({ url, body: JSON.parse(init.body) });
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ allowed: true, category: 'safe', reason: 'Clean cheer' }) } }],
+            usage: { prompt_tokens: 80, completion_tokens: 40 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      });
+
+      const res = await generateStructuredJSON({
+        channel: 'interactive',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        maxOutputTokens: 200,
+        responseSchema: {
+          type: 'OBJECT',
+          required: ['allowed', 'category', 'reason'],
+          properties: {
+            allowed: { type: 'BOOLEAN' },
+            category: { type: 'STRING' },
+            reason: { type: 'STRING' },
+          },
+        },
+      });
+      fetchSpy.mockRestore();
+
+      expect(res.provider).toBe('groq');
+      expect(res.model).toBe('openai/gpt-oss-20b');
+      expect(captured[0].url).toBe('https://api.groq.com/openai/v1/chat/completions');
+      expect(captured[0].body.reasoning_effort).toBe('low');
+      expect(captured[0].body.max_completion_tokens).toBeGreaterThanOrEqual(768);
+      expect(captured[0].body.response_format.type).toBe('json_schema');
+      expect(captured[0].body.response_format.json_schema.strict).toBe(true);
+      expect(captured[0].body.response_format.json_schema.schema.additionalProperties).toBe(false);
+
+      // Quiet window on Groq does NOT block Gemini commentary
+      expect(getCommentaryYieldReason(Date.now(), 'gemini')).toBeNull();
+
+      // Gemini 69148s (19.2h) cooldown is honored in full and persisted across restarts
+      await simulateOneDelivery({ matchId: 'demo', forcedOutcome: buildOutcome('single') });
+      setAIProviderOverride(async () => {
+        const err = new AppError('Busy', 503, 'AI_RATE_LIMITED');
+        err.providerStatus = 429;
+        err.retryAfterSeconds = 69148;
+        throw err;
+      });
+      const worker1 = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRetries: 2 });
+      const r1 = await worker1.processOneBatch({ forceFlush: true });
+      expect(r1.retryAfterMs).toBe(69148 * 1000);
+
+      const persistedMatch = await Match.findOne({ matchId: 'demo' }).select('commentaryCooldownUntil').lean();
+      expect(persistedMatch.commentaryCooldownUntil).toBeTruthy();
+      expect(new Date(persistedMatch.commentaryCooldownUntil).getTime() - Date.now()).toBeGreaterThan(69000 * 1000);
+
+      // Restarted worker hydrates the persisted cooldown and skips probing Gemini
+      const worker2 = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRetries: 2 });
+      const hydrated = await worker2.hydrateCooldownFromMatch();
+      expect(hydrated).toBeTruthy();
+      const skipped = await worker2.processOneBatch({ forceFlush: true });
+      expect(skipped.skippedReason).toBe('budget_or_cooldown');
+
+      // Innings summaries MUST also respect Gemini's persisted cooldown (0 provider calls)
+      let summaryCalls = 0;
+      setAIProviderOverride(async () => {
+        summaryCalls += 1;
+        return { highlights: ['h1', 'h2', 'h3'] };
+      });
+      const skippedSummary = await generateInningsSummary({
+        matchId: 'demo',
+        cycleId: 'demo-c1',
+        innings: 1,
+        summaryData: {
+          innings: 1,
+          teamId: 'mum',
+          totalRuns: 100,
+          wickets: 5,
+          legalBalls: 120,
+          extras: { total: 4 },
+          battingStats: [],
+          bowlingStats: [],
+          overHistory: [],
+        },
+      });
+      expect(skippedSummary.skippedReason).toBe('provider_cooldown');
+      expect(summaryCalls).toBe(0);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      resetEnvCache();
+      resetAIProviderOverride();
+    }
   });
 });
 

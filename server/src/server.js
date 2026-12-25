@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { getActiveAIConfig } from './ai/aiProvider.js';
 import { CommentaryWorker, ensureCommentaryActivationSeq } from './ai/commentaryService.js';
 import { generateInningsSummary } from './ai/inningsSummaryService.js';
 import { createApp } from './app.js';
@@ -80,9 +81,15 @@ async function startServer() {
   });
   console.log('[ws] Native WebSocket server attached at /ws.');
 
+  const interactiveAI = getActiveAIConfig('interactive');
+  const commentaryAI = getActiveAIConfig('commentary');
+  console.log(
+    `[ai] interactive=${interactiveAI.provider}/${interactiveAI.model} (key=${interactiveAI.apiKey ? 'set' : 'missing'}) commentary=${commentaryAI.provider}/${commentaryAI.model} (key=${commentaryAI.apiKey ? 'set' : 'missing'})`
+  );
+
   let commentaryWorker = null;
   let unsubscribeInningsSummary = null;
-  if (env.commentaryEnabled && env.AI_API_KEY) {
+  if (env.commentaryEnabled && commentaryAI.apiKey) {
     // Persisted one-time activation boundary: excludes pre-M6 backlog while
     // NEVER abandoning eligible post-activation balls across restarts.
     const activationSeq = await ensureCommentaryActivationSeq(DEMO_MATCH_ID);
@@ -96,10 +103,11 @@ async function startServer() {
       workerConcurrency: env.AI_COMMENTARY_CONCURRENCY,
       minSeq: activationSeq,
     });
+    const hydratedCooldown = await commentaryWorker.hydrateCooldownFromMatch();
     registerCommentaryWorker(commentaryWorker);
     commentaryWorker.start();
     console.log(
-      `[commentary] Async worker started (batchSize=${env.AI_COMMENTARY_BATCH_SIZE}, timeoutMs=${env.AI_COMMENTARY_TIMEOUT_MS}, concurrency=${env.AI_COMMENTARY_CONCURRENCY}, maxWaitMs=${env.AI_COMMENTARY_MAX_WAIT_MS}, maxRpm=${env.AI_COMMENTARY_MAX_RPM}, activationSeq=${activationSeq}).`
+      `[commentary] Async worker started (provider=${commentaryAI.provider}/${commentaryAI.model}, batchSize=${env.AI_COMMENTARY_BATCH_SIZE}, timeoutMs=${env.AI_COMMENTARY_TIMEOUT_MS}, concurrency=${env.AI_COMMENTARY_CONCURRENCY}, maxWaitMs=${env.AI_COMMENTARY_MAX_WAIT_MS}, maxRpm=${env.AI_COMMENTARY_MAX_RPM}, activationSeq=${activationSeq}${hydratedCooldown ? `, cooldownUntil=${hydratedCooldown}` : ''}).`
     );
 
     // Async post-commit 3-highlight innings summary (never blocks ball pipeline)

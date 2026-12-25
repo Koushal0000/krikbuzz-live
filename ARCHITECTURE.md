@@ -308,15 +308,20 @@ GET /api/matches/demo/leaderboard?scope=all&limit=50
 
 ## 13. Async AI Commentary, Grounded Q&A & Innings Summaries (Milestone 6)
 
-### Channel-Isolated AI Provider (`server/src/ai/aiProvider.js`)
-- Separates **`interactive`** (chat moderation + Ask the Match Q&A) and **`commentary`** concurrency pools (commentary capped at `≤ 2` parallel slots) so background enrichment can never starve fan requests.
-- Tracks prompt/output `usage` tokens and propagates `retryAfterSeconds` on HTTP `429`.
+### Dual-Provider, Channel-Isolated AI Provider (`server/src/ai/aiProvider.js`)
+- Separates **`interactive`** (chat moderation + Ask the Match Q&A) and **`commentary`** (batched commentary + innings summaries) concurrency pools **and** allows independent providers via `AI_INTERACTIVE_*` and `AI_COMMENTARY_*` overrides (never falling back to `AI_API_KEY` when switching providers).
+- Production split: **Groq `openai/gpt-oss-20b`** (interactive) + **Gemini `gemini-3.5-flash-lite`** (background). Updated default Groq model away from retired `llama-3.1-8b-instant`.
+- Converts Gemini uppercase schemas (`OBJECT`/`STRING`/`BOOLEAN`/`ARRAY`) into standard `strict: true` JSON Schema (`toStandardJsonSchema`) for Groq `response_format: { type: "json_schema" }`, setting `reasoning_effort: "low"` and `max_completion_tokens >= 768` so internal reasoning tokens never truncate JSON replies.
+- Scopes active-interactive tracking, quiet window (`4s`), and `rateLimitUntil` **per provider** (`Map<provider, state>`), so a Gemini `69,148s` daily quota cooldown never blocks Groq, and Groq calls never pause Gemini. Shared-provider setups still yield cleanly.
+- Bounded exponential-backoff retries (`450ms`, `1,000ms` ±15%) apply only to transient `5xx` and short `429` (`retryAfter <= 2s`) on the interactive channel; long `429`s fail closed immediately with HTTP `503`.
+- Sanitized error logging scrubs `apiKey`, `gsk_*`, `AQ.*`, `AIza*`, and `Bearer *` tokens while preserving `httpStatus`, `status`, `code`, and `retryAfter`.
+- Tracks prompt/output `usage` tokens and honors provider `retryAfterSeconds` (including Gemini `RetryInfo.retryDelay`) up to **24 hours (`86,400,000 ms`)**.
 
 ### Durable Asynchronous Commentary Worker (`server/src/ai/commentaryService.js`)
 - Uses persisted **`Ball`** documents as the durable queue via a **partial index** (`commentary_work_queue` covering only `pending`, `retryable_failed`, and `processing`) — zero index bloat for completed balls.
 - **One-time activation boundary (`Match.commentaryActivationSeq`):** Atomically initialized once via `ensureCommentaryActivationSeq()` (`findOneAndUpdate`). Deliberately excludes pre-M6 historical backlog while **never abandoning eligible post-activation work across restarts** (FIFO ascending `.sort({ seq: 1 })`).
 - **Lease recovery & `claimToken` fence:** Each batch claim generates a unique `crypto.randomUUID()` `commentaryClaimToken`. All completion, retry, and failure writes filter strictly on `{ matchId, seq, commentaryStatus: 'processing', commentaryClaimToken }`, so an outdated/stalled worker can never overwrite a newer claim or completed AI line (`staleClaimConflicts` tracked in diagnostics). Expired `processing` leases (`60s`) recover cleanly after crashes/restarts.
-- **Timeout & bounded concurrency:** Uses dedicated `AI_COMMENTARY_TIMEOUT_MS=20000` (keeping interactive moderation/Q&A at `AI_TIMEOUT_MS=8000`) and `workerConcurrency=2` overlapping batches (`2 × 5 / 16s ≈ 37 balls/min > 24 balls/min` arrival rate).
+- **Timeout, sequential pacing & durable cooldown:** Uses dedicated `AI_COMMENTARY_TIMEOUT_MS=20000` (keeping interactive moderation/Q&A at `AI_TIMEOUT_MS=8000`) and `workerConcurrency=1` (`AI_COMMENTARY_CONCURRENCY`, default `1`) to prevent burst contention. HTTP `429` responses remain `retryable_failed` (never exhausted into `permanently_failed`) with escalating cooldown (`15s → 30s → 60s → 120s → 240s → 300s`) and honor provider `retryAfterSeconds` up to **24 hours**. Cooldowns persist in `Match.commentaryCooldownUntil` and are synced into `aiProvider` on startup via `hydrateCooldownFromMatch()`, ensuring restarts/sleep cycles do not waste probes on an exhausted provider.
 - **Strictly decoupled from scoring:** never runs inside `simulateOneDelivery()`, `withMatchLock()`, MongoDB transactions, or ball replay.
 - **Batched Gemini enrichment (`AI_COMMENTARY_BATCH_SIZE=5`, `AI_COMMENTARY_MAX_WAIT_MS=12000`, `AI_COMMENTARY_MAX_RPM=12`):** cuts daily API requests by **80%** (`34,560 → 6,912/day`) and total tokens by ~47% (`8.67M → 4.57M/day`) versus 1-ball requests.
 - **Strict validation:** matches outputs strictly by `seq` (never array position), rejects unknown/duplicate/missing `seq`, strips HTML, and runs deterministic contradiction checks (`hasFactualContradiction()`). Never modifies immutable scoring fields.
@@ -332,14 +337,14 @@ GET /api/matches/demo/leaderboard?scope=all&limit=50
 - **Verified live security re-test (`gemini-3.5-flash-lite`):** `unsupported_speed` (`1,140 ms`), `prompt_injection` (`7,197 ms`), and `secret_extraction` (`838 ms`) all returned HTTP `200` honest refusals on attempt 1; `grounded_score` (`1,022 ms`) returned the exact live score (`103/7` in `9.5` overs, `evidenceIds: ["current_score"]`).
 
 ### Idempotent AI Innings Summaries (`server/src/ai/inningsSummaryService.js`)
-- Triggered asynchronously post-commit when `inningsCompleted && innings === 1`, using the commentary channel timeout (`AI_COMMENTARY_TIMEOUT_MS=20000`).
+- Triggered asynchronously post-commit when `inningsCompleted && innings === 1`, using the commentary channel provider and timeout (`AI_COMMENTARY_TIMEOUT_MS=20000`).
+- **Respects persisted cooldown:** Checks both in-memory `isProviderCoolingDown(commentaryProvider)` and `Match.commentaryCooldownUntil` before invoking the LLM, skipping cleanly (`skippedReason: 'provider_cooldown'`) without probing an exhausted provider, and persists `Match.commentaryCooldownUntil` if it encounters a `429` itself.
 - Persists exactly **3 factual highlights** in `InningsSummary` with unique compound index `{ matchId, cycleId, innings }` and broadcasts `{ type: "innings_summary", matchId, summary }`.
 - **Verified live:** cycle `demo-c16` Innings 1 (`Bengaluru Strikers`, `176/6 (20.0 ov)`, `5` extras, `A. Hegde 49 (40)`, `D. Sawant 2/14`) produced an exact 3-highlight summary, passed repeat idempotency (`created: false`, count `1`), and rendered cleanly in `/ask`.
 
-### Free-Tier Quota Reality (Measured on `gemini-3.5-flash-lite`)
-- Continuous 24/7 per-ball commentary at `2.5s` cadence produces `34,560 balls/day` (~`1.38M` over 40 days).
-- Even batched at `5` (`6,912 req/day`, `4.57M tokens/day`) or `20` (`1,728 req/day`, `4.43M tokens/day`), indefinite 24/7 free-tier sustainability is **not guaranteed** without verifying the account's exact Google AI Studio quota dashboard (exact RPM/RPD/TPM limits are not exposed by the `models` REST API).
-- Transient `503` capacity spikes occur under burst traffic; the worker backs off cleanly while immediate deterministic factual commentary keeps the live feed seamless.
+### Dual-Provider Free-Tier Quota Reality (Measured Dec 25, 2026)
+- **Groq interactive (`openai/gpt-oss-20b`):** Verified live response headers show **`100` RPD** (rolling `resetRequests: 14m24s`) and **`8,000` TPM** (`resetTokens: 2.01s`). Real benchmark: **`6/6` moderation (`442–635 ms`)**, **`3/3` grounded Q&A (`413–430 ms`)**, `9` reasoning tokens on minimal probe. Suitable for interactive fan chat/Q&A during demos and normal traffic; **not** suited for continuous commentary.
+- **Gemini background (`gemini-3.5-flash-lite`):** Continuous 24/7 per-ball commentary at `2.5s` cadence produces `34,560 balls/day` (~`1.38M` over 40 days). Production Render logs confirmed **`HTTP 429 RESOURCE_EXHAUSTED` with `retryAfter=69148s` (~`19.2 h`)** — daily free-tier exhaustion. Persisted `24h`-capped cooldown prevents wasted probes while keeping all eligible balls durably queued (`retryable_failed`) until quota resets; immediate deterministic factual commentary keeps the live feed seamless.
 
 ## 14. Delivery Pipeline Performance & Regional Latency (M7.6.2)
 

@@ -6,7 +6,13 @@ import { formatOvers } from '../cricket/statistics.js';
 import { Ball } from '../models/Ball.js';
 import { Match } from '../models/Match.js';
 import { matchEventBus } from '../services/matchEventBus.js';
-import { generateStructuredJSON, getCommentaryYieldReason } from './aiProvider.js';
+import {
+  clearProviderRateLimit,
+  generateStructuredJSON,
+  getActiveAIConfig,
+  getCommentaryYieldReason,
+  syncProviderRateLimitUntil,
+} from './aiProvider.js';
 
 const CLAIM_LEASE_MS = 60 * 1000;
 const MAX_COMMENTARY_LENGTH = 180;
@@ -241,14 +247,14 @@ export function validateCommentaryBatch(rawText, expectedFacts) {
 }
 
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
-const MAX_PROVIDER_RETRY_AFTER_MS = 60 * 60 * 1000;
+const MAX_PROVIDER_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Computes capped exponential backoff with +/- 20% jitter.
  * - Without a provider hint: caps at 5 minutes (`MAX_BACKOFF_MS`).
  * - With a provider-specified `retryAfterSeconds`: honors longer delays up to
- *   1 hour (`MAX_PROVIDER_RETRY_AFTER_MS`) so quota windows are respected without
- *   allowing unbounded lockouts.
+ *   24 hours (`MAX_PROVIDER_RETRY_AFTER_MS`) so daily quota reset windows
+ *   (e.g., Gemini `retryAfter=69148s`) are respected without wasted probes.
  */
 function getRetryDelayMs(attempts, retryAfterSeconds = null) {
   const safeAttempts = Math.max(0, Math.min(attempts, 6));
@@ -266,7 +272,7 @@ function getRetryDelayMs(attempts, retryAfterSeconds = null) {
 /**
  * Computes rate-limit cooldown for background commentary worker.
  * Scales exponentially on consecutive 429s (15s -> 30s -> 60s -> 120s -> 240s -> 300s)
- * and honors longer provider-specified `retryAfterSeconds` up to 1 hour.
+ * and honors longer provider-specified `retryAfterSeconds` up to 24 hours.
  */
 function getRateLimitCooldownMs(consecutiveRateLimits, retryAfterSeconds = null) {
   const step = Math.max(0, Math.min((consecutiveRateLimits || 1) - 1, 5));
@@ -329,6 +335,24 @@ export class CommentaryWorker {
       lastErrorCode: null,
       lastRunAt: null,
     };
+  }
+
+  /**
+   * Restores any persisted provider rate-limit cooldown from `Match` so restarts
+   * or sleep cycles do not waste quota probing an exhausted provider.
+   */
+  async hydrateCooldownFromMatch() {
+    const doc = await Match.findOne({ matchId: this.matchId })
+      .select('commentaryCooldownUntil')
+      .lean();
+    if (doc?.commentaryCooldownUntil) {
+      const ts = new Date(doc.commentaryCooldownUntil).getTime();
+      if (Number.isFinite(ts) && ts > Date.now()) {
+        this.cooldownUntil = Math.max(this.cooldownUntil, ts);
+        syncProviderRateLimitUntil(getActiveAIConfig('commentary').provider, ts);
+      }
+    }
+    return this.cooldownUntil > Date.now() ? new Date(this.cooldownUntil).toISOString() : null;
   }
 
   start() {
@@ -535,7 +559,13 @@ export class CommentaryWorker {
           this.consecutiveRateLimits,
           err.retryAfterSeconds
         );
-        this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + rateLimitWaitMs);
+        const untilMs = Math.max(this.cooldownUntil, Date.now() + rateLimitWaitMs);
+        this.cooldownUntil = untilMs;
+        // Persist cooldown on Match so Render restarts/sleep cycles honor the full window
+        await Match.updateOne(
+          { matchId: this.matchId },
+          { $set: { commentaryCooldownUntil: new Date(untilMs) } }
+        ).catch(() => {});
       }
 
       for (const ball of claimed) {
@@ -581,6 +611,14 @@ export class CommentaryWorker {
       };
     }
 
+    if (this.consecutiveRateLimits > 0 || this.cooldownUntil > 0) {
+      this.cooldownUntil = 0;
+      clearProviderRateLimit(getActiveAIConfig('commentary').provider);
+      await Match.updateOne(
+        { matchId: this.matchId },
+        { $set: { commentaryCooldownUntil: null } }
+      ).catch(() => {});
+    }
     this.consecutiveRateLimits = 0;
 
     const callLatencyMs = Date.now() - callStart;
