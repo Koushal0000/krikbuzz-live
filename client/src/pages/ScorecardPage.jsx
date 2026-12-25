@@ -74,8 +74,13 @@ function InningsScorecard({
                         </span>
                       )}
                     </span>
-                    <span className="block text-[11px] text-[#52647D] sm:hidden">
+                    <span className="block text-[11px] text-[#465A73] sm:hidden">
                       {batter.dismissalText}
+                      {(batter.fours > 0 || batter.sixes > 0) && (
+                        <span className="ml-1.5 font-medium text-[#203B60] tabular-nums">
+                          · {batter.fours}×4, {batter.sixes}×6
+                        </span>
+                      )}
                     </span>
                   </td>
                   <td className="py-2.5 px-2 text-xs text-[#52647D] hidden sm:table-cell">

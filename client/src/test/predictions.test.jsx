@@ -281,6 +281,9 @@ describe('LeaderboardPage', () => {
     renderAt('/leaderboard');
     expect((await screen.findAllByText('Kiran Verma')).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('1 participant')).toBeInTheDocument();
+    // Low-participation spotlight invites fans honestly without fake users
+    expect(screen.getByText(/Claim a podium spot/i)).toBeInTheDocument();
+    expect(screen.getByText(/2 spots open in the top 3/i)).toBeInTheDocument();
 
     // Push real-time 3-participant WS update
     await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0));

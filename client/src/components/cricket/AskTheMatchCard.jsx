@@ -72,9 +72,10 @@ export function AskTheMatchCard({ matchId = 'demo' }) {
 
           <Link
             to="/ask"
-            className="rounded-full border border-white/20 bg-white/10 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] text-[#DCE8FC] hover:bg-white/20 transition-colors"
+            aria-label="Open full Ask the Match page"
+            className="shrink-0 rounded-full border border-white/24 bg-white/12 px-3 py-1 text-[10.5px] font-bold text-white hover:bg-white/22 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF795C] transition-colors"
           >
-            Expand
+            Full view →
           </Link>
         </div>
 

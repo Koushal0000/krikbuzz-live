@@ -49,7 +49,14 @@ export function LeaderboardPage() {
   );
 
   const showPodium = leaderboard.length >= 3;
+  const showLowParticipationHighlight = leaderboard.length > 0 && leaderboard.length < 3;
   const podiumEntries = showPodium ? leaderboard.slice(0, 3) : [];
+  const rankBadgeStyle = (rank) => {
+    if (rank === 1) return 'bg-[#FF795C]/18 text-[#9E2F18] border border-[#FF795C]/40';
+    if (rank === 2) return 'bg-[#3878F2]/14 text-[#1A4EC0] border border-[#3878F2]/35';
+    if (rank === 3) return 'bg-[#DCE8FC] text-[#142943] border border-[#C7D9F6]';
+    return 'bg-[#F0F4FA] text-[#52647D] border border-transparent';
+  };
 
   return (
     <div className="min-h-[calc(100vh-140px)] bg-[#F0F4FA]">
@@ -186,6 +193,68 @@ export function LeaderboardPage() {
               </div>
             )}
 
+            {/* Low-Participation Top-Ranked Spotlight (1–2 real participants, zero fakes) */}
+            {showLowParticipationHighlight && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                {leaderboard.map((entry) => {
+                  const style = PODIUM_STYLES[entry.rank] || PODIUM_STYLES[3];
+                  const isYou = user?.id === entry.userId;
+                  return (
+                    <motion.div
+                      key={entry.userId}
+                      layout="position"
+                      transition={{ duration: 0.2 }}
+                      className={`flex items-center gap-3.5 rounded-2xl border p-4 ${style.ring}`}
+                    >
+                      <div
+                        aria-hidden="true"
+                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full font-display text-sm font-extrabold ${style.avatar}`}
+                      >
+                        {getInitials(entry.displayName)}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`inline-block rounded-full px-2 py-0.5 font-display text-[10px] font-extrabold ${style.badge}`}
+                          >
+                            #{entry.rank}
+                          </span>
+                          {isYou && (
+                            <span className="text-[10px] font-bold uppercase text-[#1F5BD1]">
+                              You
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 truncate font-display text-sm font-extrabold text-[#142238]">
+                          {entry.displayName}
+                        </p>
+                        <p className="text-[11px] font-medium text-[#52647D] tabular-nums">
+                          {entry.totalPoints} pts · {entry.exactPredictions} exact · {entry.totalPredictions} settled
+                        </p>
+                      </div>
+                    </motion.div>
+                  );
+                })}
+
+                <Link
+                  to="/predictions"
+                  className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#B7C9E6] bg-white/80 p-4 text-center hover:border-[#3878F2] hover:bg-white transition-colors"
+                >
+                  <p className="font-display text-sm font-extrabold text-[#142238]">
+                    Claim a podium spot
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[#52647D]">
+                    {leaderboard.length === 1
+                      ? '2 spots open in the top 3'
+                      : '1 spot open in the top 3'}
+                  </p>
+                  <span className="mt-2 inline-flex rounded-full bg-[#2463DC] px-3 py-1 text-[11px] font-bold text-white">
+                    Predict next over →
+                  </span>
+                </Link>
+              </div>
+            )}
+
             {/* Full Standings Table (Desktop) & Stacked Rows (Mobile) */}
             <section className="overflow-hidden rounded-2xl border border-[#DCE4EF] bg-white">
               <div className="flex items-center justify-between border-b border-[#DCE4EF] px-5 py-3.5">
@@ -219,8 +288,12 @@ export function LeaderboardPage() {
                           key={entry.userId}
                           className={isYou ? 'bg-[#DCE8FC]/55' : 'hover:bg-[#F9FBFE]'}
                         >
-                          <td className="px-5 py-3 font-display font-extrabold text-[#142238] tabular-nums">
-                            #{entry.rank}
+                          <td className="px-5 py-3">
+                            <span
+                              className={`inline-flex min-w-[34px] justify-center rounded-full px-2 py-0.5 font-display text-xs font-extrabold tabular-nums ${rankBadgeStyle(entry.rank)}`}
+                            >
+                              #{entry.rank}
+                            </span>
                           </td>
                           <td className="px-3 py-3 font-semibold text-[#142238]">
                             <span className="inline-flex items-center gap-2.5">

@@ -67,6 +67,7 @@ export function CommentaryPreview({ balls = [], match, isLoading = false }) {
   const descending = [...balls].sort((a, b) => b.seq - a.seq);
   const groups = groupBallsByOver(descending);
   const aiCount = balls.filter((b) => b.commentarySource === 'ai').length;
+  const factualCount = Math.max(0, balls.length - aiCount);
 
   return (
     <section
@@ -86,11 +87,14 @@ export function CommentaryPreview({ balls = [], match, isLoading = false }) {
           </h2>
         </div>
 
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE4EF] bg-[#F0F4FA] px-3 py-1 text-[11px] font-semibold text-[#52647D]">
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE4EF] bg-[#F0F4FA] px-3 py-1 text-[11px] font-semibold text-[#42556E]">
           {aiCount > 0 ? (
             <>
               <Sparkles className="h-3 w-3 text-[#2463DC]" aria-hidden="true" />
-              <span>{aiCount} AI-enriched</span>
+              <span>
+                {aiCount} AI-enriched
+                {factualCount > 0 ? ` · ${factualCount} factual` : ''}
+              </span>
             </>
           ) : (
             <span>Factual event log</span>
@@ -169,13 +173,20 @@ export function CommentaryPreview({ balls = [], match, isLoading = false }) {
                         <div className="flex flex-wrap items-baseline justify-between gap-2">
                           <h3 className="flex flex-wrap items-center gap-1.5 font-sans text-[14px] font-bold leading-snug text-[#142238]">
                             <span>{view.headline}</span>
-                            {ball.commentarySource === 'ai' && (
+                            {ball.commentarySource === 'ai' ? (
                               <span
                                 title="Enriched by Gemini AI using verified ball data"
                                 className="inline-flex items-center gap-0.5 rounded-full bg-[#DCE8FC] px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-[0.06em] text-[#1F5BD1]"
                               >
                                 <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
                                 <span>AI</span>
+                              </span>
+                            ) : (
+                              <span
+                                title="Deterministic factual commentary from persisted match event"
+                                className="inline-flex items-center rounded-full border border-[#DCE4EF] bg-[#F5F8FC] px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-[0.05em] text-[#52647D]"
+                              >
+                                Factual
                               </span>
                             )}
                           </h3>

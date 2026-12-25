@@ -5,6 +5,7 @@ import {
   MessageSquareText,
   Radio,
   Sparkles,
+  Target,
   Trophy,
   X,
 } from 'lucide-react';
@@ -19,9 +20,10 @@ import { StatusChip } from '../ui/StatusChip.jsx';
 const NAV_ITEMS = [
   { to: '/', label: 'Match Centre', shortLabel: 'Match', icon: Radio, end: true },
   { to: '/scorecard', label: 'Scorecard', shortLabel: 'Cards', icon: ClipboardList },
-  { to: '/predictions', label: 'Predictions', shortLabel: 'Predict', icon: Sparkles },
+  { to: '/predictions', label: 'Predictions', shortLabel: 'Predict', icon: Target },
   { to: '/leaderboard', label: 'Leaderboard', shortLabel: 'Ranks', icon: Trophy },
   { to: '/fan-zone', label: 'Fan Zone', shortLabel: 'Fan', icon: MessageSquareText },
+  { to: '/ask', label: 'Ask the Match', shortLabel: 'Ask', icon: Sparkles, accentIcon: true },
 ];
 
 function getInitials(name) {
@@ -76,23 +78,33 @@ export function AppShell() {
               <BrandMark compact />
             </Link>
 
-            <nav aria-label="Primary navigation" className="hidden lg:flex items-center gap-6">
-              {NAV_ITEMS.map(({ to, label, end }) => (
+            <nav aria-label="Primary navigation" className="hidden lg:flex items-center gap-5">
+              {NAV_ITEMS.map((item) => {
+                const NavIcon = item.icon;
+                return (
                 <NavLink
-                  key={to}
-                  to={to}
-                  end={end}
+                  key={item.to}
+                  to={item.to}
+                  end={item.end}
                   className={({ isActive }) =>
-                    `relative py-4.5 text-[13px] font-semibold transition-colors duration-150 ${
+                    `relative inline-flex items-center gap-1.5 whitespace-nowrap py-4.5 text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3878F2] focus-visible:ring-offset-2 focus-visible:ring-offset-[#101C30] rounded-sm ${
                       isActive
                         ? 'text-white'
-                        : 'text-[#B5C6DC] hover:text-white'
+                        : 'text-[#C2D1E4] hover:text-white'
                     }`
                   }
                 >
                   {({ isActive }) => (
                     <>
-                      <span>{label}</span>
+                      {item.accentIcon && (
+                        <NavIcon
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            isActive ? 'text-[#FF795C]' : 'text-[#86AEF7]'
+                          }`}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>{item.label}</span>
                       {isActive && (
                         <motion.span
                           layoutId="desktop-nav-indicator"
@@ -104,7 +116,8 @@ export function AppShell() {
                     </>
                   )}
                 </NavLink>
-              ))}
+                );
+              })}
             </nav>
           </div>
 
@@ -321,7 +334,7 @@ export function AppShell() {
         </div>
 
         <div className="border-t border-white/10">
-          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-4 text-[11px] text-[#96ACC7] sm:px-6 lg:px-8">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-4 text-[11px] text-[#B5C6DC] sm:px-6 lg:px-8">
             <span>Krikbuzz Live · India AI Open Round 2</span>
             <span>Live simulation — fictional T20 fixture · Persistent event log</span>
           </div>
@@ -331,7 +344,7 @@ export function AppShell() {
       {/* Mobile Bottom Navigation */}
       <nav
         aria-label="Bottom navigation"
-        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-white/12 bg-[#101C30]/96 backdrop-blur-md lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-6 border-t border-white/12 bg-[#101C30]/96 backdrop-blur-md lg:hidden"
       >
         {NAV_ITEMS.map((item) => {
           const NavIcon = item.icon;
@@ -340,9 +353,10 @@ export function AppShell() {
               key={item.to}
               to={item.to}
               end={item.end}
+              aria-label={item.label}
               className={({ isActive }) =>
-                `relative flex min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-[10px] font-semibold transition-colors ${
-                  isActive ? 'text-white' : 'text-[#9FB5CF]'
+                `relative flex min-h-[56px] flex-col items-center justify-center gap-1 px-0.5 text-[10px] font-semibold transition-colors ${
+                  isActive ? 'text-white' : 'text-[#B5C6DC]'
                 }`
               }
             >

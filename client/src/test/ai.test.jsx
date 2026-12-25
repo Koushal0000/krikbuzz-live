@@ -199,6 +199,8 @@ describe('AskTheMatchPage — grounded Q&A, refusal, error retry & summaries', (
 
     renderAt('/ask');
     expect(await screen.findByText('Mumbai scored 164/6.')).toBeInTheDocument();
+    // Ask the Match is directly discoverable in primary & bottom navigation
+    expect(screen.getAllByRole('link', { name: /Ask the Match/i }).length).toBeGreaterThanOrEqual(2);
 
     // Suggested question -> grounded answer
     await user.click(screen.getByRole('button', { name: /Who is the top scorer\?/i }));
