@@ -27,6 +27,57 @@ const pools = {
   commentary: { active: 0, queue: [] },
 };
 
+// Shared cross-channel priority & quota protection state.
+// Both channels share the same Gemini API key/project RPM quota, so background
+// commentary yields whenever interactive user traffic is active, cooling down
+// briefly afterward, or after any channel hits HTTP 429.
+const INTERACTIVE_QUIET_WINDOW_MS = 4000;
+const INTERACTIVE_RETRY_DELAYS_MS = Object.freeze([450, 1000]);
+const MAX_INTERACTIVE_RETRY_AFTER_SECONDS = 2;
+const MAX_INTERACTIVE_RETRY_ELAPSED_MS = 10000;
+const SHARED_RATE_LIMIT_MIN_COOLDOWN_MS = 5000;
+const SHARED_RATE_LIMIT_DEFAULT_COOLDOWN_MS = 15000;
+const SHARED_RATE_LIMIT_MAX_COOLDOWN_MS = 60000;
+
+let activeInteractiveCount = 0;
+let lastInteractiveFinishedAt = 0;
+let sharedRateLimitUntil = 0;
+
+function resetPriorityState() {
+  activeInteractiveCount = 0;
+  lastInteractiveFinishedAt = 0;
+  sharedRateLimitUntil = 0;
+}
+
+/**
+ * Returns the reason background commentary should yield right now, or `null`
+ * if the shared provider quota is clear for a background batch.
+ */
+export function getCommentaryYieldReason(now = Date.now()) {
+  if (activeInteractiveCount > 0) return 'interactive_active';
+  if (now < sharedRateLimitUntil) return 'shared_rate_limit_cooldown';
+  if (lastInteractiveFinishedAt > 0 && now - lastInteractiveFinishedAt < INTERACTIVE_QUIET_WINDOW_MS) {
+    return 'interactive_quiet_window';
+  }
+  return null;
+}
+
+export function shouldYieldCommentary(now = Date.now()) {
+  return getCommentaryYieldReason(now) !== null;
+}
+
+function noteRateLimit(retryAfterSeconds = null) {
+  const rawMs =
+    Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+      ? retryAfterSeconds * 1000
+      : SHARED_RATE_LIMIT_DEFAULT_COOLDOWN_MS;
+  const boundedMs = Math.max(
+    SHARED_RATE_LIMIT_MIN_COOLDOWN_MS,
+    Math.min(SHARED_RATE_LIMIT_MAX_COOLDOWN_MS, Math.round(rawMs))
+  );
+  sharedRateLimitUntil = Math.max(sharedRateLimitUntil, Date.now() + boundedMs);
+}
+
 /**
  * Allows isolated automated tests (`NODE_ENV === 'test'`) to inject a
  * deterministic mock provider without ever risking production bypass.
@@ -40,6 +91,112 @@ export function setAIProviderOverride(handler) {
 
 export function resetAIProviderOverride() {
   testProviderOverride = null;
+  resetPriorityState();
+}
+
+export function resetAIPriorityStateForTests() {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('AI priority reset is strictly restricted to NODE_ENV=test.');
+  }
+  resetPriorityState();
+}
+
+function scrubSecretText(raw, apiKey) {
+  let text = String(raw || '').replace(/[\r\n\t]+/g, ' ').trim();
+  if (apiKey) {
+    text = text.split(apiKey).join('[REDACTED]');
+  }
+  text = text
+    .replace(/AQ\.[A-Za-z0-9._-]+/g, '[REDACTED]')
+    .replace(/AIza[A-Za-z0-9_-]{16,}/g, '[REDACTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
+  return text.slice(0, 160);
+}
+
+function parseRetryAfterHeader(value) {
+  if (!value) return null;
+  const num = Number(String(value).trim());
+  if (Number.isFinite(num) && num > 0) return num;
+  return null;
+}
+
+async function parseProviderError(res, apiKey) {
+  let statusText = '';
+  let errorCode = null;
+  let reason = '';
+  let retryAfterSeconds = parseRetryAfterHeader(res.headers?.get?.('retry-after'));
+
+  try {
+    const rawBody = (await res.text()).slice(0, 2000);
+    if (rawBody) {
+      const parsed = JSON.parse(rawBody);
+      const errObj = parsed?.error || parsed;
+      if (typeof errObj?.status === 'string') statusText = errObj.status.slice(0, 64);
+      if (errObj?.code !== undefined) errorCode = String(errObj.code).slice(0, 32);
+      if (typeof errObj?.message === 'string') reason = scrubSecretText(errObj.message, apiKey);
+      if (!retryAfterSeconds && Array.isArray(errObj?.details)) {
+        const retryInfo = errObj.details.find(
+          (d) => typeof d?.retryDelay === 'string' || String(d?.['@type'] || '').includes('RetryInfo')
+        );
+        const match = /^(\d+(?:\.\d+)?)s$/i.exec(String(retryInfo?.retryDelay || '').trim());
+        if (match) {
+          const parsedDelay = Number(match[1]);
+          if (Number.isFinite(parsedDelay) && parsedDelay > 0) retryAfterSeconds = parsedDelay;
+        }
+      }
+    }
+  } catch {
+    // Non-JSON or unreadable error body — rely on HTTP status only.
+  }
+
+  return { statusText, errorCode, reason, retryAfterSeconds };
+}
+
+function logSanitizedProviderError({ provider, model, channel, httpStatus, info }) {
+  const parts = [
+    `[ai] provider=${provider}`,
+    `model=${model}`,
+    `channel=${channel}`,
+    `httpStatus=${httpStatus}`,
+  ];
+  if (info.statusText) parts.push(`status=${info.statusText}`);
+  if (info.errorCode) parts.push(`code=${info.errorCode}`);
+  if (info.retryAfterSeconds) parts.push(`retryAfter=${info.retryAfterSeconds}s`);
+  if (info.reason) parts.push(`reason="${info.reason}"`);
+  console.warn(parts.join(' '));
+}
+
+function buildProviderHttpError({ httpStatus, info }) {
+  const isRateLimit = httpStatus === 429;
+  const err = new AppError(
+    isRateLimit
+      ? 'AI service is momentarily busy. Please try again in a few seconds.'
+      : 'AI provider is temporarily unavailable. Please try again.',
+    503,
+    isRateLimit ? 'AI_RATE_LIMITED' : 'AI_UNAVAILABLE'
+  );
+  err.providerStatus = httpStatus;
+  if (info.statusText) err.providerReason = info.statusText;
+  if (info.retryAfterSeconds) err.retryAfterSeconds = info.retryAfterSeconds;
+  return err;
+}
+
+function waitWithJitter(baseMs) {
+  const jittered = Math.max(0, Math.round(baseMs * (0.85 + Math.random() * 0.3)));
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, jittered);
+    timer.unref?.();
+  });
+}
+
+function isRetryableInteractiveError(err, elapsedMs) {
+  if (elapsedMs >= MAX_INTERACTIVE_RETRY_ELAPSED_MS) return false;
+  const status = err?.providerStatus;
+  if (status && status >= 500 && status < 600) return true;
+  if (status === 429 || err?.code === 'AI_RATE_LIMITED') {
+    return !err?.retryAfterSeconds || err.retryAfterSeconds <= MAX_INTERACTIVE_RETRY_AFTER_SECONDS;
+  }
+  return false;
 }
 
 async function withConcurrencySlot(channel, maxConcurrency, fn) {
@@ -75,7 +232,7 @@ export function getActiveAIConfig() {
     apiKey: env.AI_API_KEY?.trim() || '',
     timeoutMs: env.AI_TIMEOUT_MS || 8000,
     maxConcurrency: env.AI_MAX_CONCURRENCY || 10,
-    commentaryMaxConcurrency: Math.max(1, Math.min(2, Math.floor((env.AI_MAX_CONCURRENCY || 10) / 4) || 1)),
+    commentaryMaxConcurrency: env.AI_COMMENTARY_CONCURRENCY || 1,
   };
 }
 
@@ -106,6 +263,7 @@ async function fetchWithTimeout(url, options, timeoutMs) {
 async function callGemini({
   apiKey,
   model,
+  channel = 'interactive',
   systemPrompt,
   userPrompt,
   responseSchema,
@@ -150,15 +308,15 @@ async function callGemini({
   );
 
   if (!res.ok) {
-    const err = new AppError(
-      'AI provider returned an error. Please try again.',
-      503,
-      res.status === 429 ? 'AI_RATE_LIMITED' : 'AI_UNAVAILABLE'
-    );
-    err.providerStatus = res.status;
-    const ra = Number(res.headers.get('retry-after'));
-    if (Number.isFinite(ra) && ra > 0) err.retryAfterSeconds = ra;
-    throw err;
+    const info = await parseProviderError(res, apiKey);
+    logSanitizedProviderError({
+      provider: 'gemini',
+      model,
+      channel,
+      httpStatus: res.status,
+      info,
+    });
+    throw buildProviderHttpError({ httpStatus: res.status, info });
   }
 
   const data = await res.json();
@@ -182,6 +340,8 @@ async function callGemini({
 
 async function callOpenAICompatible({
   url,
+  provider = 'openai-compatible',
+  channel = 'interactive',
   apiKey,
   model,
   systemPrompt,
@@ -215,15 +375,15 @@ async function callOpenAICompatible({
   );
 
   if (!res.ok) {
-    const err = new AppError(
-      'AI provider returned an error. Please try again.',
-      503,
-      res.status === 429 ? 'AI_RATE_LIMITED' : 'AI_UNAVAILABLE'
-    );
-    err.providerStatus = res.status;
-    const ra = Number(res.headers.get('retry-after'));
-    if (Number.isFinite(ra) && ra > 0) err.retryAfterSeconds = ra;
-    throw err;
+    const info = await parseProviderError(res, apiKey);
+    logSanitizedProviderError({
+      provider,
+      model,
+      channel,
+      httpStatus: res.status,
+      info,
+    });
+    throw buildProviderHttpError({ httpStatus: res.status, info });
   }
 
   const data = await res.json();
@@ -246,7 +406,8 @@ async function callOpenAICompatible({
 
 /**
  * Invokes the configured LLM provider with strict structured JSON output,
- * channel-isolated concurrency, timeout protection, and at most one transient retry.
+ * channel-isolated concurrency, interactive priority tracking, timeout
+ * protection, and bounded exponential backoff retries on transient errors.
  */
 export async function generateStructuredJSON({
   systemPrompt,
@@ -256,30 +417,73 @@ export async function generateStructuredJSON({
   temperature = 0,
   maxOutputTokens = 200,
   timeoutMs = null,
+  retryDelaysMs = INTERACTIVE_RETRY_DELAYS_MS,
 }) {
   const config = getActiveAIConfig();
   const effectiveTimeoutMs = timeoutMs ?? config.timeoutMs;
   const limit =
     channel === 'commentary' ? config.commentaryMaxConcurrency : config.maxConcurrency;
+  const isInteractive = channel !== 'commentary';
+
+  const executeWithRetries = async (invokeOnce, startedAt) => {
+    const maxRetries = isInteractive ? retryDelaysMs.length : 0;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await invokeOnce();
+      } catch (err) {
+        if (err?.providerStatus === 429 || err?.code === 'AI_RATE_LIMITED') {
+          noteRateLimit(err?.retryAfterSeconds);
+        }
+        const elapsedMs = Date.now() - startedAt;
+        if (
+          isInteractive &&
+          attempt < maxRetries &&
+          isRetryableInteractiveError(err, elapsedMs)
+        ) {
+          const hintedMs =
+            err?.retryAfterSeconds && err.retryAfterSeconds > 0
+              ? err.retryAfterSeconds * 1000
+              : 0;
+          const delayMs = Math.max(retryDelaysMs[attempt] ?? 450, hintedMs);
+          await waitWithJitter(delayMs);
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
 
   if (testProviderOverride) {
     return withConcurrencySlot(channel, limit, async () => {
-      const raw = await testProviderOverride({
-        systemPrompt,
-        userPrompt,
-        responseSchema,
-        channel,
-        temperature,
-        maxOutputTokens,
-        timeoutMs: effectiveTimeoutMs,
-        config,
-      });
-      return {
-        rawText: typeof raw === 'string' ? raw : JSON.stringify(raw),
-        provider: config.provider,
-        model: config.model,
-        usage: { promptTokens: 0, outputTokens: 0 },
-      };
+      if (isInteractive) activeInteractiveCount += 1;
+      const startedAt = Date.now();
+      try {
+        const raw = await executeWithRetries(
+          () =>
+            testProviderOverride({
+              systemPrompt,
+              userPrompt,
+              responseSchema,
+              channel,
+              temperature,
+              maxOutputTokens,
+              timeoutMs: effectiveTimeoutMs,
+              config,
+            }),
+          startedAt
+        );
+        return {
+          rawText: typeof raw === 'string' ? raw : JSON.stringify(raw),
+          provider: config.provider,
+          model: config.model,
+          usage: { promptTokens: 0, outputTokens: 0 },
+        };
+      } finally {
+        if (isInteractive) {
+          activeInteractiveCount = Math.max(0, activeInteractiveCount - 1);
+          lastInteractiveFinishedAt = Date.now();
+        }
+      }
     });
   }
 
@@ -297,6 +501,7 @@ export async function generateStructuredJSON({
         return callGemini({
           apiKey: config.apiKey,
           model: config.model,
+          channel,
           systemPrompt,
           userPrompt,
           responseSchema,
@@ -308,6 +513,8 @@ export async function generateStructuredJSON({
       if (config.provider === 'groq') {
         return callOpenAICompatible({
           url: 'https://api.groq.com/openai/v1/chat/completions',
+          provider: 'groq',
+          channel,
           apiKey: config.apiKey,
           model: config.model,
           systemPrompt,
@@ -320,6 +527,8 @@ export async function generateStructuredJSON({
       if (config.provider === 'openrouter') {
         return callOpenAICompatible({
           url: 'https://openrouter.ai/api/v1/chat/completions',
+          provider: 'openrouter',
+          channel,
           apiKey: config.apiKey,
           model: config.model,
           systemPrompt,
@@ -340,31 +549,21 @@ export async function generateStructuredJSON({
       );
     };
 
+    if (isInteractive) activeInteractiveCount += 1;
+    const startedAt = Date.now();
     try {
-      const result = await invokeOnce();
+      const result = await executeWithRetries(invokeOnce, startedAt);
       return {
         rawText: result.text,
         provider: config.provider,
         model: config.model,
         usage: result.usage,
       };
-    } catch (err) {
-      // Retry at most once ONLY for transient provider 5xx errors on interactive channel
-      if (
-        channel === 'interactive' &&
-        err?.providerStatus &&
-        err.providerStatus >= 500 &&
-        err.providerStatus < 600
-      ) {
-        const result = await invokeOnce();
-        return {
-          rawText: result.text,
-          provider: config.provider,
-          model: config.model,
-          usage: result.usage,
-        };
+    } finally {
+      if (isInteractive) {
+        activeInteractiveCount = Math.max(0, activeInteractiveCount - 1);
+        lastInteractiveFinishedAt = Date.now();
       }
-      throw err;
     }
   });
 }

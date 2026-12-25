@@ -365,4 +365,60 @@ describe('Genuine-contract AI moderation pipeline (mocked provider)', () => {
     demoClient.ws.close();
     otherClient.ws.close();
   });
+
+  it('retries transient 429/503 moderation errors with backoff and still fails closed when exhausted', async () => {
+    const { token } = await signupFan('retry@example.com', 'Retry Fan');
+
+    // 1. Fails once with 429 (no retry-after), once with 503, succeeds on 3rd attempt -> HTTP 201
+    let attempts = 0;
+    const timestamps = [];
+    setAIProviderOverride(async () => {
+      attempts += 1;
+      timestamps.push(Date.now());
+      if (attempts === 1) {
+        const err = new AppError('Busy', 503, 'AI_RATE_LIMITED');
+        err.providerStatus = 429;
+        throw err;
+      }
+      if (attempts === 2) {
+        const err = new AppError('Overloaded', 503, 'AI_UNAVAILABLE');
+        err.providerStatus = 503;
+        throw err;
+      }
+      return { allowed: true, category: 'safe', reason: 'Respectful cheer' };
+    });
+
+    const okRes = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Great comeback over!' });
+    expect(okRes.status).toBe(201);
+    expect(attempts).toBe(3);
+    // Verify genuine backoff occurred (not zero-delay hammer)
+    expect(timestamps[1] - timestamps[0]).toBeGreaterThanOrEqual(300);
+    expect(timestamps[2] - timestamps[1]).toBeGreaterThanOrEqual(750);
+
+    // 2. Persistent 429 with long retryAfterSeconds=30 fails closed immediately (1 attempt) -> HTTP 503
+    let longAttempts = 0;
+    setAIProviderOverride(async () => {
+      longAttempts += 1;
+      const err = new AppError('AI service is momentarily busy. Please try again in a few seconds.', 503, 'AI_RATE_LIMITED');
+      err.providerStatus = 429;
+      err.retryAfterSeconds = 30;
+      throw err;
+    });
+
+    const failRes = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Should not bypass moderation' });
+    expect(failRes.status).toBe(503);
+    expect(failRes.body.code).toBe('AI_RATE_LIMITED');
+    expect(longAttempts).toBe(1);
+
+    // Unmoderated message MUST NOT be persisted
+    const stored = await ChatMessage.find({ matchId: 'demo' }).lean();
+    expect(stored).toHaveLength(1);
+    expect(stored[0].text).toBe('Great comeback over!');
+  });
 });

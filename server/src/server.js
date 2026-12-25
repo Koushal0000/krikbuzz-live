@@ -93,13 +93,13 @@ async function startServer() {
       maxRpm: env.AI_COMMENTARY_MAX_RPM,
       maxRetries: env.AI_COMMENTARY_MAX_RETRIES,
       timeoutMs: env.AI_COMMENTARY_TIMEOUT_MS,
-      workerConcurrency: 2,
+      workerConcurrency: env.AI_COMMENTARY_CONCURRENCY,
       minSeq: activationSeq,
     });
     registerCommentaryWorker(commentaryWorker);
     commentaryWorker.start();
     console.log(
-      `[commentary] Async worker started (batchSize=${env.AI_COMMENTARY_BATCH_SIZE}, timeoutMs=${env.AI_COMMENTARY_TIMEOUT_MS}, concurrency=2, maxWaitMs=${env.AI_COMMENTARY_MAX_WAIT_MS}, maxRpm=${env.AI_COMMENTARY_MAX_RPM}, activationSeq=${activationSeq}).`
+      `[commentary] Async worker started (batchSize=${env.AI_COMMENTARY_BATCH_SIZE}, timeoutMs=${env.AI_COMMENTARY_TIMEOUT_MS}, concurrency=${env.AI_COMMENTARY_CONCURRENCY}, maxWaitMs=${env.AI_COMMENTARY_MAX_WAIT_MS}, maxRpm=${env.AI_COMMENTARY_MAX_RPM}, activationSeq=${activationSeq}).`
     );
 
     // Async post-commit 3-highlight innings summary (never blocks ball pipeline)

@@ -38,6 +38,7 @@ const envSchema = z.object({
   AI_COMMENTARY_MAX_WAIT_MS: z.coerce.number().int().min(500).max(60000).default(12000),
   AI_COMMENTARY_MAX_RPM: z.coerce.number().int().min(1).max(120).default(12),
   AI_COMMENTARY_MAX_RETRIES: z.coerce.number().int().min(0).max(10).default(3),
+  AI_COMMENTARY_CONCURRENCY: z.coerce.number().int().min(1).max(2).default(1),
   CHAT_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(100).default(5),
   CHAT_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).max(60000).default(10000),
 });

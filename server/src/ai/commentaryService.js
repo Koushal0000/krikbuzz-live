@@ -6,7 +6,7 @@ import { formatOvers } from '../cricket/statistics.js';
 import { Ball } from '../models/Ball.js';
 import { Match } from '../models/Match.js';
 import { matchEventBus } from '../services/matchEventBus.js';
-import { generateStructuredJSON } from './aiProvider.js';
+import { generateStructuredJSON, getCommentaryYieldReason } from './aiProvider.js';
 
 const CLAIM_LEASE_MS = 60 * 1000;
 const MAX_COMMENTARY_LENGTH = 180;
@@ -268,7 +268,7 @@ export class CommentaryWorker {
     maxRpm = null,
     maxRetries = null,
     timeoutMs = null,
-    workerConcurrency = 2,
+    workerConcurrency = 1,
     pollIntervalMs = 2000,
     minSeq = null,
   } = {}) {
@@ -331,9 +331,20 @@ export class CommentaryWorker {
 
   _hasBudget(now) {
     if (now < this.cooldownUntil) return false;
+    if (getCommentaryYieldReason(now) !== null) return false;
     const cutoff = now - 60000;
     this.requestTimestamps = this.requestTimestamps.filter((ts) => ts > cutoff);
     return this.requestTimestamps.length < this.maxRpm;
+  }
+
+  _getSkipReason(now) {
+    if (now < this.cooldownUntil) return 'budget_or_cooldown';
+    const yieldReason = getCommentaryYieldReason(now);
+    if (yieldReason) return yieldReason;
+    const cutoff = now - 60000;
+    this.requestTimestamps = this.requestTimestamps.filter((ts) => ts > cutoff);
+    if (this.requestTimestamps.length >= this.maxRpm) return 'budget_or_cooldown';
+    return null;
   }
 
   async _tick() {
@@ -380,8 +391,9 @@ export class CommentaryWorker {
   async processOneBatch({ forceFlush = false, claimTokenOverride = null, afterClaimHook = null } = {}) {
     const now = new Date();
     const nowMs = now.getTime();
-    if (!this._hasBudget(nowMs)) {
-      return { processed: 0, skippedReason: 'budget_or_cooldown' };
+    const skipReason = this._getSkipReason(nowMs);
+    if (skipReason) {
+      return { processed: 0, skippedReason: skipReason };
     }
 
     const leaseExpiry = new Date(nowMs - CLAIM_LEASE_MS);

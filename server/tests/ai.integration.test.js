@@ -2,8 +2,11 @@ import http from 'node:http';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import request from 'supertest';
 import WebSocket from 'ws';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  generateStructuredJSON,
+  getCommentaryYieldReason,
+  resetAIPriorityStateForTests,
   resetAIProviderOverride,
   setAIProviderOverride,
 } from '../src/ai/aiProvider.js';
@@ -346,6 +349,126 @@ describe('Durable async CommentaryWorker (mocked LLM)', () => {
     expect(ball.commentaryStatus).toBe('completed');
     expect(ball.aiCommentary).toBe('Worker B verified line.');
     expect(ball.commentaryClaimToken).toBeNull();
+  });
+
+  it('defaults to concurrency=1 and yields to active interactive calls and shared 429 cooldown without dropping pending balls', async () => {
+    await simulateOneDelivery({ matchId: 'demo', forcedOutcome: buildOutcome('dot') });
+
+    const worker = new CommentaryWorker({ matchId: 'demo', batchSize: 1, maxWaitMs: 0, maxRpm: 10, maxRetries: 2 });
+    expect(worker.workerConcurrency).toBe(1);
+
+    // Hold an interactive call open and verify commentary yields cleanly
+    let releaseInteractive;
+    const gate = new Promise((resolve) => { releaseInteractive = resolve; });
+    setAIProviderOverride(async ({ channel }) => {
+      if (channel === 'interactive') {
+        await gate;
+        return { allowed: true, category: 'safe', reason: 'Safe' };
+      }
+      return { commentaries: [{ seq: 1, commentary: 'Dot ball delivered.' }] };
+    });
+
+    const interactiveCall = generateStructuredJSON({
+      channel: 'interactive',
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getCommentaryYieldReason()).toBe('interactive_active');
+    const whileActive = await worker.processOneBatch({ forceFlush: true });
+    expect(whileActive.processed).toBe(0);
+    expect(whileActive.skippedReason).toBe('interactive_active');
+
+    // Ball MUST remain untouched (`pending`, 0 attempts)
+    let ball = await Ball.findOne({ matchId: 'demo', seq: 1 }).lean();
+    expect(ball.commentaryStatus).toBe('pending');
+    expect(ball.commentaryAttempts || 0).toBe(0);
+
+    releaseInteractive();
+    await interactiveCall;
+
+    // Quiet window immediately after interactive completion also defers background work
+    expect(getCommentaryYieldReason()).toBe('interactive_quiet_window');
+    const inQuiet = await worker.processOneBatch({ forceFlush: true });
+    expect(inQuiet.skippedReason).toBe('interactive_quiet_window');
+
+    // After interactive hits 429, commentary yields to shared cooldown
+    setAIProviderOverride(async () => {
+      const err = new AppError('Busy', 503, 'AI_RATE_LIMITED');
+      err.providerStatus = 429;
+      err.retryAfterSeconds = 10;
+      throw err;
+    });
+    await expect(
+      generateStructuredJSON({ channel: 'interactive', systemPrompt: 's', userPrompt: 'u', retryDelaysMs: [] })
+    ).rejects.toMatchObject({ statusCode: 503, code: 'AI_RATE_LIMITED' });
+    expect(getCommentaryYieldReason()).toBe('shared_rate_limit_cooldown');
+
+    // Once priority state clears, durable pending ball recovers cleanly
+    resetAIPriorityStateForTests();
+    setAIProviderOverride(async () => ({
+      commentaries: [{ seq: 1, commentary: 'Dot ball delivered.' }],
+    }));
+    const recovered = await worker.processOneBatch({ forceFlush: true });
+    expect(recovered.processed).toBe(1);
+    ball = await Ball.findOne({ matchId: 'demo', seq: 1 }).lean();
+    expect(ball.commentaryStatus).toBe('completed');
+  });
+
+  it('logs sanitized upstream Gemini error metadata without leaking API keys and differentiates 429 vs 5xx errors', async () => {
+    resetAIProviderOverride();
+    const prevKey = process.env.AI_API_KEY;
+    const fakeKey = 'AQ.TestSecretKeyValue123456789';
+    process.env.AI_API_KEY = fakeKey;
+    resetEnvCache();
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 429,
+            status: 'RESOURCE_EXHAUSTED',
+            message: `Quota exceeded for key ${fakeKey}`,
+            details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '12s' }],
+          },
+        }),
+        { status: 429, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    try {
+      await expect(
+        generateStructuredJSON({
+          channel: 'interactive',
+          systemPrompt: 'sys',
+          userPrompt: 'usr',
+          retryDelaysMs: [],
+        })
+      ).rejects.toMatchObject({
+        statusCode: 503,
+        code: 'AI_RATE_LIMITED',
+        providerStatus: 429,
+        retryAfterSeconds: 12,
+        message: 'AI service is momentarily busy. Please try again in a few seconds.',
+      });
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const logged = warnSpy.mock.calls[0].join(' ');
+      expect(logged).toContain('httpStatus=429');
+      expect(logged).toContain('status=RESOURCE_EXHAUSTED');
+      expect(logged).toContain('retryAfter=12s');
+      expect(logged).not.toContain(fakeKey);
+      expect(logged).toContain('[REDACTED]');
+    } finally {
+      fetchSpy.mockRestore();
+      warnSpy.mockRestore();
+      if (prevKey === undefined) delete process.env.AI_API_KEY;
+      else process.env.AI_API_KEY = prevKey;
+      resetEnvCache();
+      resetAIPriorityStateForTests();
+    }
   });
 });
 
