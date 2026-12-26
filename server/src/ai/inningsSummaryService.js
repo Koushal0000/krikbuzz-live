@@ -5,6 +5,7 @@ import { formatOvers, getLeadingWicketTaker, getTopScorer } from '../cricket/sta
 import { InningsSummary } from '../models/InningsSummary.js';
 import { Match } from '../models/Match.js';
 import { matchEventBus } from '../services/matchEventBus.js';
+import { tryReserveBackgroundDailyQuota } from './commentaryService.js';
 import {
   clearRateLimit,
   generateStructuredJSON,
@@ -68,7 +69,7 @@ export async function generateInningsSummary({
     }
   } else {
     matchDoc = await Match.findOne({ matchId })
-      .select('commentaryCooldownUntil commentaryCooldownProvider')
+      .select('commentaryCooldownUntil commentaryCooldownProvider commentaryDailyUsage')
       .lean();
   }
   if (matchDoc?.commentaryCooldownUntil) {
@@ -91,6 +92,13 @@ export async function generateInningsSummary({
   }
   if (!source) {
     return { summary: null, created: false };
+  }
+
+  // Atomically reserve a slot in the shared rolling 24h background quota
+  const env = getEnv();
+  const reservation = await tryReserveBackgroundDailyQuota(matchId, env.AI_COMMENTARY_MAX_RPD);
+  if (!reservation.allowed) {
+    return { summary: null, created: false, skippedReason: 'daily_budget_exhausted' };
   }
 
   const team = getTeamConfig(source.teamId);

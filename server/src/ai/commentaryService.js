@@ -17,6 +17,69 @@ import {
 
 const CLAIM_LEASE_MS = 60 * 1000;
 const MAX_COMMENTARY_LENGTH = 180;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Atomically reserves one slot in the shared rolling 24h background quota
+ * (`Match.commentaryDailyUsage`) using a single MongoDB aggregation-pipeline
+ * `findOneAndUpdate`. Safe across concurrent commentary + innings-summary calls
+ * AND across server restarts/sleep cycles.
+ */
+export async function tryReserveBackgroundDailyQuota(
+  matchId = DEMO_MATCH_ID,
+  maxRpd = null,
+  nowMs = Date.now()
+) {
+  const limit = maxRpd ?? getEnv().AI_COMMENTARY_MAX_RPD;
+  const cutoff = new Date(nowMs - DAY_MS);
+  const nowDate = new Date(nowMs);
+
+  const updated = await Match.findOneAndUpdate(
+    {
+      matchId,
+      $or: [
+        { 'commentaryDailyUsage.windowStart': null },
+        { 'commentaryDailyUsage.windowStart': { $exists: false } },
+        { 'commentaryDailyUsage.windowStart': { $lte: cutoff } },
+        { 'commentaryDailyUsage.count': { $lt: limit } },
+      ],
+    },
+    [
+      {
+        $set: {
+          commentaryDailyUsage: {
+            $cond: [
+              {
+                $or: [
+                  { $eq: [{ $ifNull: ['$commentaryDailyUsage.windowStart', null] }, null] },
+                  { $lte: ['$commentaryDailyUsage.windowStart', cutoff] },
+                ],
+              },
+              { windowStart: nowDate, count: 1 },
+              {
+                windowStart: '$commentaryDailyUsage.windowStart',
+                count: { $add: [{ $ifNull: ['$commentaryDailyUsage.count', 0] }, 1] },
+              },
+            ],
+          },
+        },
+      },
+    ],
+    { new: true }
+  )
+    .select('commentaryDailyUsage')
+    .lean();
+
+  if (!updated) {
+    return { allowed: false, count: limit, windowStartMs: null };
+  }
+
+  return {
+    allowed: true,
+    count: updated.commentaryDailyUsage.count,
+    windowStartMs: new Date(updated.commentaryDailyUsage.windowStart).getTime(),
+  };
+}
 
 /**
  * Atomically initializes and returns the persistent one-time activation boundary
@@ -330,6 +393,11 @@ export class CommentaryWorker {
     this.requestTimestamps = [];
     this.dailyWindowStartMs = 0;
     this.dailyRequestCount = 0;
+    // Fair interleaved scheduling alternates oldest backlog recovery (FIFO) with
+    // latest live-head deliveries so recent viewers still receive fresh AI lines
+    // without starving or abandoning older pending work.
+    this.preferNewestNext = false;
+    this.lastBatchDirection = null;
 
     // Observable runtime telemetry
     this.metrics = {
@@ -387,29 +455,10 @@ export class CommentaryWorker {
   }
 
   _getActiveDailyCount(nowMs) {
-    if (!this.dailyWindowStartMs || nowMs - this.dailyWindowStartMs >= 24 * 60 * 60 * 1000) {
+    if (!this.dailyWindowStartMs || nowMs - this.dailyWindowStartMs >= DAY_MS) {
       return 0;
     }
     return this.dailyRequestCount;
-  }
-
-  async _recordDailyRequest(nowMs) {
-    const dayMs = 24 * 60 * 60 * 1000;
-    if (!this.dailyWindowStartMs || nowMs - this.dailyWindowStartMs >= dayMs) {
-      this.dailyWindowStartMs = nowMs;
-      this.dailyRequestCount = 1;
-      await Match.updateOne(
-        { matchId: this.matchId },
-        { $set: { commentaryDailyUsage: { windowStart: new Date(nowMs), count: 1 } } }
-      ).catch(() => {});
-      return;
-    }
-
-    this.dailyRequestCount += 1;
-    await Match.updateOne(
-      { matchId: this.matchId },
-      { $inc: { 'commentaryDailyUsage.count': 1 } }
-    ).catch(() => {});
   }
 
   start() {
@@ -493,7 +542,12 @@ export class CommentaryWorker {
    * a unique `claimToken` lease fence so stale/outdated workers can NEVER
    * overwrite newer claims or completed commentary.
    */
-  async processOneBatch({ forceFlush = false, claimTokenOverride = null, afterClaimHook = null } = {}) {
+  async processOneBatch({
+    forceFlush = false,
+    claimTokenOverride = null,
+    afterClaimHook = null,
+    direction = null,
+  } = {}) {
     const now = new Date();
     const nowMs = now.getTime();
     const skipReason = this._getSkipReason(nowMs);
@@ -521,14 +575,23 @@ export class CommentaryWorker {
       ],
     };
 
-    const candidates = await Ball.find(eligibleFilter)
-      .sort({ seq: 1 }) // Process oldest pending post-activation work first (FIFO fairness, zero abandonment!)
+    const batchDirection = direction || (this.preferNewestNext ? 'newest' : 'oldest');
+    const sortSpec = batchDirection === 'newest' ? { seq: -1 } : { seq: 1 };
+    const rawCandidates = await Ball.find(eligibleFilter)
+      .sort(sortSpec)
       .limit(this.batchSize)
       .lean();
+    const candidates = batchDirection === 'newest' ? rawCandidates.reverse() : rawCandidates;
 
     if (candidates.length === 0) {
       return { processed: 0, skippedReason: 'empty' };
     }
+
+    // Advance alternation ONLY once eligible work exists
+    if (!direction) {
+      this.preferNewestNext = !this.preferNewestNext;
+    }
+    this.lastBatchDirection = batchDirection;
 
     // Wait briefly until batch fills OR oldest candidate exceeds `maxWaitMs`
     if (!forceFlush && candidates.length < this.batchSize) {
@@ -584,8 +647,34 @@ export class CommentaryWorker {
     }
 
     const facts = claimed.map(toCompactBallFact);
+    // Atomically reserve a slot in the shared rolling 24h background quota BEFORE calling Groq
+    const reservation = await tryReserveBackgroundDailyQuota(this.matchId, this.maxRpd, nowMs);
+    if (!reservation.allowed) {
+      // Release claimed balls cleanly without burning attempts
+      for (const ball of claimed) {
+        await Ball.updateOne(
+          {
+            matchId: this.matchId,
+            seq: ball.seq,
+            commentaryStatus: 'processing',
+            commentaryClaimToken: claimToken,
+          },
+          {
+            $set: {
+              commentaryStatus: ball.commentaryErrorCode ? 'retryable_failed' : 'pending',
+              commentaryClaimedAt: null,
+              commentaryClaimToken: null,
+            },
+            $inc: { commentaryAttempts: -1 },
+          }
+        ).catch(() => {});
+      }
+      return { processed: 0, skippedReason: 'daily_budget_exhausted' };
+    }
+
+    this.dailyWindowStartMs = reservation.windowStartMs;
+    this.dailyRequestCount = reservation.count;
     this.requestTimestamps.push(nowMs);
-    await this._recordDailyRequest(nowMs);
     this.metrics.providerRequests += 1;
     this.metrics.lastRunAt = now.toISOString();
 
@@ -817,6 +906,8 @@ export class CommentaryWorker {
         this.dailyWindowStartMs && this._getActiveDailyCount(Date.now()) > 0
           ? new Date(this.dailyWindowStartMs + 24 * 60 * 60 * 1000).toISOString()
           : null,
+      schedulingMode: 'interleaved',
+      lastBatchDirection: this.lastBatchDirection,
       interactiveReserveRpd: getEnv().AI_INTERACTIVE_RESERVE_RPD,
       interactiveReserveTpm: getEnv().AI_INTERACTIVE_RESERVE_TPM,
       quotaSnapshot: getQuotaSnapshot(),

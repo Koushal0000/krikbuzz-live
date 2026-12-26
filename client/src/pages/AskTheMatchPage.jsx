@@ -67,6 +67,7 @@ export function AskTheMatchPage() {
           question: q,
           answer: res.answer,
           answerable: res.answerable,
+          source: res.source || null,
           evidenceIds: res.evidenceIds || [],
           snapshot: res.snapshot,
         },
@@ -176,10 +177,22 @@ export function AskTheMatchPage() {
                             <p className="break-words">{item.answer}</p>
                           </div>
                           {item.snapshot && (
-                            <p className="mt-2 border-t border-[#DCE4EF]/70 pt-1.5 text-[10.5px] font-medium text-[#52647D] tabular-nums">
-                              Snapshot: {item.snapshot.cycleId} · Innings {item.snapshot.innings} · seq #{item.snapshot.asOfSeq}
-                              {item.evidenceIds.length > 0 && ` · Sources: ${item.evidenceIds.join(', ')}`}
-                            </p>
+                            <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-[#DCE4EF]/70 pt-1.5 text-[10.5px] font-medium text-[#52647D] tabular-nums">
+                              {item.answerable && item.source === 'factual_fallback' && (
+                                <span className="rounded bg-[#E4ECF6] px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-[0.06em] text-[#475B75]">
+                                  Factual fallback
+                                </span>
+                              )}
+                              {item.answerable && item.source === 'ai' && (
+                                <span className="rounded bg-[#DCE8FC] px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-[0.06em] text-[#1F5BD1]">
+                                  AI
+                                </span>
+                              )}
+                              <span>
+                                Snapshot: {item.snapshot.cycleId} · Innings {item.snapshot.innings} · seq #{item.snapshot.asOfSeq}
+                                {item.evidenceIds.length > 0 && ` · Sources: ${item.evidenceIds.join(', ')}`}
+                              </span>
+                            </div>
                           )}
                         </div>
                       </div>

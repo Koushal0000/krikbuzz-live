@@ -179,6 +179,16 @@ describe('AskTheMatchPage — grounded Q&A, refusal, error retry & summaries', (
           return Promise.resolve(mockJson({
             answer: 'R. Deshmukh is the top scorer with 6 runs.',
             answerable: true,
+            source: 'ai',
+            evidenceIds: ['leading_scorer'],
+            snapshot: { cycleId: 'demo-c1', innings: 1, asOfSeq: 1 },
+          }));
+        }
+        if (mode === 'fallback') {
+          return Promise.resolve(mockJson({
+            answer: 'Factual match snapshot (AI temporarily unavailable): Leading run scorer is R. Deshmukh.',
+            answerable: true,
+            source: 'factual_fallback',
             evidenceIds: ['leading_scorer'],
             snapshot: { cycleId: 'demo-c1', innings: 1, asOfSeq: 1 },
           }));
@@ -187,6 +197,7 @@ describe('AskTheMatchPage — grounded Q&A, refusal, error retry & summaries', (
           return Promise.resolve(mockJson({
             answer: "I don't have enough recorded match data to answer that question.",
             answerable: false,
+            source: 'ai',
             evidenceIds: [],
             snapshot: { cycleId: 'demo-c1', innings: 1, asOfSeq: 1 },
           }));
@@ -202,14 +213,21 @@ describe('AskTheMatchPage — grounded Q&A, refusal, error retry & summaries', (
     // Ask the Match is directly discoverable in primary & bottom navigation
     expect(screen.getAllByRole('link', { name: /Ask the Match/i }).length).toBeGreaterThanOrEqual(2);
 
-    // Suggested question -> grounded answer
+    // Suggested question -> grounded AI answer with distinct AI label
     await user.click(screen.getByRole('button', { name: /Who is the top scorer\?/i }));
     expect(await screen.findByText(/R. Deshmukh is the top scorer with 6 runs./i)).toBeInTheDocument();
     expect(screen.getByText(/Sources: leading_scorer/i)).toBeInTheDocument();
+    expect(screen.getAllByText('AI').length).toBeGreaterThanOrEqual(2);
+
+    // Factual fallback answer -> visibly labeled FACTUAL FALLBACK
+    mode = 'fallback';
+    const input = screen.getByLabelText(/Ask a question about the match/i);
+    await user.type(input, 'Who leads the runs?');
+    await user.click(screen.getByRole('button', { name: /^Ask$/i }));
+    expect(await screen.findByText(/Factual fallback/i)).toBeInTheDocument();
 
     // Unsupported question -> honest refusal
     mode = 'refuse';
-    const input = screen.getByLabelText(/Ask a question about the match/i);
     await user.type(input, 'What is the weather?');
     await user.click(screen.getByRole('button', { name: /^Ask$/i }));
     expect(await screen.findByText(/don't have enough recorded match data/i)).toBeInTheDocument();

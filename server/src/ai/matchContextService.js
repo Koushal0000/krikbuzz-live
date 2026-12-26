@@ -6,6 +6,8 @@ import {
 import {
   calculateRunRate,
   calculateRequiredRunRate,
+  calculateStrikeRate,
+  calculateEconomy,
   formatOvers,
   getLeadingWicketTaker,
   getTopScorer,
@@ -15,9 +17,24 @@ import { Ball } from '../models/Ball.js';
 import { Match } from '../models/Match.js';
 import { AppError } from '../utils/errors.js';
 
+function getTopScorersTied(battingStats = [], topRuns = 0) {
+  if (!battingStats.length || topRuns <= 0) return [];
+  return battingStats
+    .filter((b) => (b.runs || 0) === topRuns)
+    .sort((a, b) => a.balls - b.balls || a.battingOrder - b.battingOrder);
+}
+
+function getTopWicketTakersTied(bowlingStats = [], topWickets = 0) {
+  if (!bowlingStats.length || topWickets <= 0) return [];
+  return bowlingStats
+    .filter((b) => (b.wickets || 0) === topWickets)
+    .sort((a, b) => a.runsConceded - b.runsConceded);
+}
+
 /**
  * Captures a single, internally consistent logical match snapshot and builds
- * deterministic, ID-keyed cricket evidence facts for grounded AI Q&A.
+ * deterministic, ID-keyed cricket evidence facts + structured facts for grounded
+ * AI Q&A and transparent deterministic fallback.
  *
  * All Ball queries are strictly bounded by `seq <= asOfSeq` and `cycleId` so
  * live simulator ticks during an LLM call never cause contradictory answers.
@@ -74,8 +91,15 @@ export async function buildConsistentMatchContext(matchId) {
     ]),
   ]);
 
-  const topScorer = getTopScorer(matchDoc.battingStats || []);
-  const leadingWicketTaker = getLeadingWicketTaker(matchDoc.bowlingStats || []);
+  const currentBatting = matchDoc.battingStats || [];
+  const currentBowling = matchDoc.bowlingStats || [];
+  const topScorer = getTopScorer(currentBatting);
+  const topScorersTied = topScorer ? getTopScorersTied(currentBatting, topScorer.runs) : [];
+  const leadingWicketTaker = getLeadingWicketTaker(currentBowling);
+  const topBowlersTied = leadingWicketTaker
+    ? getTopWicketTakersTied(currentBowling, leadingWicketTaker.wickets)
+    : [];
+
   const runRate = roundTo(calculateRunRate(matchDoc.totalRuns, matchDoc.legalBalls), 2);
   const requiredRunRate =
     matchDoc.innings === 2
@@ -128,24 +152,38 @@ export async function buildConsistentMatchContext(matchId) {
     });
   }
 
+  let topScorerDetail = null;
   if (topScorer) {
+    const sr = roundTo(calculateStrikeRate(topScorer.runs, topScorer.balls), 1);
+    const tiedText =
+      topScorersTied.length > 1
+        ? ` Tied at ${topScorer.runs} runs with: ${topScorersTied.map((b) => `${b.name} (${b.runs} off ${b.balls})`).join(', ')}.`
+        : '';
+    topScorerDetail = { ...topScorer, strikeRate: sr, tiedCount: topScorersTied.length, tiedNames: topScorersTied.map((b) => b.name) };
     evidence.push({
       id: 'leading_scorer',
-      fact: `Leading run scorer in current innings: ${topScorer.name} with ${topScorer.runs} runs off ${topScorer.balls} balls (${topScorer.fours} fours, ${topScorer.sixes} sixes, ${topScorer.isOut ? 'out' : 'not out'}).`,
+      fact: `Leading run scorer in current innings (Innings ${matchDoc.innings}, ${battingTeam.name}): ${topScorer.name} with ${topScorer.runs} runs off ${topScorer.balls} balls (SR ${sr}, ${topScorer.fours} fours, ${topScorer.sixes} sixes, ${topScorer.isOut ? 'out' : 'not out'}).${tiedText}`,
     });
   }
 
+  let topBowlerDetail = null;
   if (leadingWicketTaker) {
+    const econ = roundTo(calculateEconomy(leadingWicketTaker.runsConceded, leadingWicketTaker.legalBalls), 2);
+    const tiedText =
+      topBowlersTied.length > 1
+        ? ` Tied on ${leadingWicketTaker.wickets} wicket(s) with: ${topBowlersTied.map((b) => `${b.name} (${b.wickets}/${b.runsConceded})`).join(', ')}.`
+        : '';
+    topBowlerDetail = { ...leadingWicketTaker, economy: econ, tiedCount: topBowlersTied.length, tiedNames: topBowlersTied.map((b) => b.name) };
     evidence.push({
       id: 'leading_wicket_taker',
-      fact: `Leading wicket taker in current innings: ${leadingWicketTaker.name} with ${leadingWicketTaker.wickets} wicket(s) for ${leadingWicketTaker.runsConceded} runs in ${formatOvers(leadingWicketTaker.legalBalls)} overs.`,
+      fact: `Leading wicket taker in current innings (Innings ${matchDoc.innings}, ${bowlingTeam.name}): ${leadingWicketTaker.name} with ${leadingWicketTaker.wickets} wicket(s) for ${leadingWicketTaker.runsConceded} runs in ${formatOvers(leadingWicketTaker.legalBalls)} overs (econ ${econ}).${tiedText}`,
     });
   }
 
   if (lastCompletedOver) {
     evidence.push({
       id: 'last_over',
-      fact: `Last completed over (Over ${lastCompletedOver.overNumber}): ${lastCompletedOver.runs} runs (${lastCompletedOver.batterRuns || 0} batter runs, ${lastCompletedOver.extraRuns || 0} extras), ${lastCompletedOver.wickets} wicket(s), bowled by ${PLAYER_BY_ID[lastCompletedOver.bowlerId]?.name || lastCompletedOver.bowlerId}.`,
+      fact: `Last completed over (Over ${lastCompletedOver.overNumber}): ${lastCompletedOver.runs} runs (${lastCompletedOver.batterRuns || 0} batter runs, ${lastCompletedOver.extraRuns || 0} extras; ${lastCompletedOver.wides || 0} wides, ${lastCompletedOver.noBalls || 0} no-balls), ${lastCompletedOver.wickets} wicket(s), bowled by ${PLAYER_BY_ID[lastCompletedOver.bowlerId]?.name || lastCompletedOver.bowlerId}.`,
     });
   }
 
@@ -156,15 +194,48 @@ export async function buildConsistentMatchContext(matchId) {
     });
   }
 
+  // Overall match leaders across BOTH innings when first innings is completed
+  let matchTopScorer = topScorerDetail
+    ? { ...topScorerDetail, innings: matchDoc.innings, teamName: battingTeam.name }
+    : null;
+  let matchTopBowler = topBowlerDetail
+    ? { ...topBowlerDetail, innings: matchDoc.innings, teamName: bowlingTeam.name }
+    : null;
+
   if (matchDoc.firstInningsSummary) {
     const fi = matchDoc.firstInningsSummary;
     const fiTeam = getTeamConfig(fi.teamId);
+    const fiBowlTeam = getTeamConfig(fi.bowlingTeamId);
     const fiTop = getTopScorer(fi.battingStats || []);
     const fiBowler = getLeadingWicketTaker(fi.bowlingStats || []);
     evidence.push({
       id: 'first_innings_summary',
       fact: `First innings summary: ${fiTeam.name} scored ${fi.totalRuns}/${fi.wickets} in ${formatOvers(fi.legalBalls)} overs.${fiTop ? ` Top scorer: ${fiTop.name} (${fiTop.runs} off ${fiTop.balls}).` : ''}${fiBowler ? ` Best bowler: ${fiBowler.name} (${fiBowler.wickets}/${fiBowler.runsConceded}).` : ''}`,
     });
+
+    if (fiTop) {
+      const fiSr = roundTo(calculateStrikeRate(fiTop.runs, fiTop.balls), 1);
+      const fiEntry = { ...fiTop, strikeRate: fiSr, innings: 1, teamName: fiTeam.name };
+      if (!matchTopScorer || fiEntry.runs > matchTopScorer.runs || (fiEntry.runs === matchTopScorer.runs && fiEntry.balls < matchTopScorer.balls)) {
+        matchTopScorer = fiEntry;
+      }
+      evidence.push({
+        id: 'match_top_scorer',
+        fact: `Overall match top scorer across both innings: ${matchTopScorer.name} (${matchTopScorer.teamName}, Innings ${matchTopScorer.innings}) with ${matchTopScorer.runs} runs off ${matchTopScorer.balls} balls (SR ${matchTopScorer.strikeRate}).${topScorer && matchTopScorer.innings === 1 ? ` Current innings (Innings 2) leader is ${topScorer.name} with ${topScorer.runs} runs off ${topScorer.balls} balls.` : ''}`,
+      });
+    }
+
+    if (fiBowler) {
+      const fiEcon = roundTo(calculateEconomy(fiBowler.runsConceded, fiBowler.legalBalls), 2);
+      const fiBEntry = { ...fiBowler, economy: fiEcon, innings: 1, teamName: fiBowlTeam.name };
+      if (!matchTopBowler || fiBEntry.wickets > matchTopBowler.wickets || (fiBEntry.wickets === matchTopBowler.wickets && fiBEntry.runsConceded < matchTopBowler.runsConceded)) {
+        matchTopBowler = fiBEntry;
+      }
+      evidence.push({
+        id: 'match_leading_wicket_taker',
+        fact: `Overall match leading wicket taker across both innings: ${matchTopBowler.name} (${matchTopBowler.teamName}, Innings ${matchTopBowler.innings}) with ${matchTopBowler.wickets} wicket(s) for ${matchTopBowler.runsConceded} runs in ${formatOvers(matchTopBowler.legalBalls)} overs (econ ${matchTopBowler.economy}).`,
+      });
+    }
   }
 
   if (matchDoc.lastMatchResult) {
@@ -185,5 +256,27 @@ export async function buildConsistentMatchContext(matchId) {
       tournament: matchDoc.tournament,
     },
     evidence,
+    facts: {
+      battingTeam: battingTeam.name,
+      bowlingTeam: bowlingTeam.name,
+      innings: matchDoc.innings,
+      totalRuns: matchDoc.totalRuns,
+      wickets: matchDoc.wickets,
+      overs: formatOvers(matchDoc.legalBalls),
+      legalBalls: matchDoc.legalBalls,
+      ballsRemaining,
+      target: matchDoc.target,
+      runsNeeded,
+      runRate,
+      requiredRunRate,
+      extras: matchDoc.extras || { wides: 0, noBalls: 0, total: 0 },
+      boundaries: bStats,
+      topScorer: topScorerDetail,
+      matchTopScorer,
+      leadingWicketTaker: topBowlerDetail,
+      matchTopBowler,
+      lastCompletedOver,
+      hasFirstInningsSummary: Boolean(matchDoc.firstInningsSummary),
+    },
   };
 }
